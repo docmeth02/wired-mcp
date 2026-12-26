@@ -29,7 +29,7 @@ jobs:
   build:
     name: Build ${{ matrix.asset }}
     needs: check
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -37,23 +37,12 @@ jobs:
           - target: bun-linux-x64
             asset: wired-mcp-linux-x64
             extension: ""
-            runner: ubuntu-latest
           - target: bun-linux-arm64
             asset: wired-mcp-linux-arm64
             extension: ""
-            runner: ubuntu-latest
-          - target: bun-darwin-x64
-            asset: wired-mcp-darwin-x64
-            extension: ""
-            runner: macos-latest
-          - target: bun-darwin-arm64
-            asset: wired-mcp-darwin-arm64
-            extension: ""
-            runner: macos-latest
           - target: bun-windows-x64
             asset: wired-mcp-windows-x64
             extension: ".exe"
-            runner: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -70,19 +59,10 @@ jobs:
             --target="${{ matrix.target }}" \
             --outfile="dist/${{ matrix.asset }}${{ matrix.extension }}"
           chmod +x "dist/${{ matrix.asset }}${{ matrix.extension }}"
-      - name: Ad-hoc sign macOS binary
-        if: startsWith(matrix.target, 'bun-darwin-')
-        run: |
-          codesign -f -s - "dist/${{ matrix.asset }}${{ matrix.extension }}"
-          codesign -v "dist/${{ matrix.asset }}${{ matrix.extension }}"
       - name: Generate checksum
         run: |
           cd dist
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${{ matrix.asset }}${{ matrix.extension }}" > "${{ matrix.asset }}.sha256"
-          else
-            shasum -a 256 "${{ matrix.asset }}${{ matrix.extension }}" > "${{ matrix.asset }}.sha256"
-          fi
+          sha256sum "${{ matrix.asset }}${{ matrix.extension }}" > "${{ matrix.asset }}.sha256"
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
         with:
@@ -92,10 +72,48 @@ jobs:
             dist/${{ matrix.asset }}.sha256
           if-no-files-found: error
 
+  build-macos:
+    name: Build macOS binaries
+    needs: check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Cross-compile and ad-hoc sign macOS binaries
+        run: |
+          mkdir -p dist
+          for entry in "bun-darwin-x64:wired-mcp-darwin-x64" "bun-darwin-arm64:wired-mcp-darwin-arm64"; do
+            target="${entry%%:*}"
+            asset="${entry##*:}"
+            bun build src/main.ts --compile \
+              --no-compile-autoload-dotenv \
+              --no-compile-autoload-bunfig \
+              --target="$target" \
+              --outfile="dist/$asset"
+            chmod +x "dist/$asset"
+            codesign -f -s - "dist/$asset"
+            codesign -v "dist/$asset"
+            (cd dist && shasum -a 256 "$asset" > "$asset.sha256")
+          done
+      - name: Upload macOS binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: wired-mcp-macos
+          path: |
+            dist/wired-mcp-darwin-x64
+            dist/wired-mcp-darwin-x64.sha256
+            dist/wired-mcp-darwin-arm64
+            dist/wired-mcp-darwin-arm64.sha256
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
