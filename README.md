@@ -17,7 +17,7 @@ bun run build
 
 GitHub Actions builds standalone binaries for Linux (x64/arm64), macOS (x64/arm64) and Windows (x64) and uploads them as workflow artifacts with SHA-256 checksums. Pushing a `v*` tag that matches `package.json` and `APP_VERSION` publishes those binaries plus `SHA256SUMS` to a GitHub Release; tags containing a hyphen are marked prereleases.
 
-Current binaries are unsigned. macOS Gatekeeper may require code signing and notarization before downloaded builds open without a warning.
+macOS binaries are ad-hoc signed for binary integrity but are not Developer ID signed or notarized. Gatekeeper may still warn before downloaded builds open until Developer ID signing and notarization are added.
 
 Live end-to-end tests require a Wired server account with file, account, topic and kick privileges:
 

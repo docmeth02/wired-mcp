@@ -9,7 +9,7 @@ export const GS_CHAR = "\x1d";
 export const RS_CHAR = "\x1e";
 
 export const APP_NAME = "wired-mcp";
-export const APP_VERSION = "0.1.0";
+export const APP_VERSION = "0.1.1";
 
 /** Server rejects a frame once its input buffer reaches 262144 bytes. */
 export const MAX_OUTBOUND_FRAME = 262143;

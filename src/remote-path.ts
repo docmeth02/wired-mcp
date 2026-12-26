@@ -9,7 +9,7 @@ export function normalizeRemotePath(input: string): string {
   if (input.includes("\0") || input.includes(EOT_CHAR) || input.includes(FS_CHAR)) {
     throw new WiredError("INVALID_ARGUMENT", "Remote path contains a forbidden control character");
   }
-  let value = input.trim();
+  let value = input;
   if (!value.startsWith("/")) value = `/${value}`;
   const normalized = path.posix.normalize(value);
   if (normalized.length > 1 && normalized.endsWith("/")) return normalized.replace(/\/+$/, "");

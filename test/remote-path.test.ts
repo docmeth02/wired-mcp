@@ -6,9 +6,17 @@ describe("remote paths", () => {
   test("normalizes to absolute POSIX paths", () => {
     expect(normalizeRemotePath("/")).toBe("/");
     expect(normalizeRemotePath("pub/file.txt")).toBe("/pub/file.txt");
-    expect(normalizeRemotePath(" /pub//sub/ ")).toBe("/pub/sub");
+    expect(normalizeRemotePath("/pub//sub/")).toBe("/pub/sub");
     expect(normalizeRemotePath("/a/b/../c/")).toBe("/a/c");
     expect(normalizeRemotePath("/..")).toBe("/");
+  });
+
+  test("preserves leading and trailing spaces in names", () => {
+    expect(normalizeRemotePath("/Drafts ")).toBe("/Drafts ");
+    expect(normalizeRemotePath("/Drafts")).toBe("/Drafts");
+    expect(normalizeRemotePath("/ Drafts")).toBe("/ Drafts");
+    expect(normalizeRemotePath(" Drafts ")).toBe("/ Drafts ");
+    expect(remoteBasename("/Drafts ")).toBe("Drafts ");
   });
 
   test("rejects empty paths and control separators", () => {

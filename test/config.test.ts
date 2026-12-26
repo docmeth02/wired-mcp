@@ -139,6 +139,57 @@ describe("loadConfig", () => {
     }
   });
 
+  test("WIRED_ENV_FILE ignores cwd .env values absent from the selected file", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "wired-env-selected-"));
+    try {
+      const localRoot = path.join(dir, "local");
+      await writeFile(
+        path.join(dir, ".env"),
+        [
+          "WIRED_SERVER_URL=fallback.example",
+          "WIRED_USERNAME=fallback-user",
+          "WIRED_PASSWORD=fallback-pass",
+          "WIRED_TLS_INSECURE=1",
+          `WIRED_LOCAL_ROOT=${path.join(dir, "leaked-root")}`,
+        ].join("\n"),
+      );
+      await writeFile(
+        path.join(dir, "selected.env"),
+        [
+          "WIRED_SERVER_URL=selected.example",
+          "WIRED_USERNAME=selected-user",
+          "WIRED_PASSWORD=selected-pass",
+        ].join("\n"),
+      );
+      const configPath = fileURLToPath(new URL("../src/config.ts", import.meta.url));
+      const script = `import { loadConfig } from ${JSON.stringify(configPath)}; const c = loadConfig(process.env, { loadDotEnv: true }); console.log(JSON.stringify({ host: c.host, username: c.username, password: c.password, insecure: c.tls.insecure, localRoot: c.localRoot }));`;
+      const childEnv: Record<string, string> = {};
+      for (const [key, value] of Object.entries(process.env)) {
+        if (value !== undefined && !key.startsWith("WIRED_")) childEnv[key] = value;
+      }
+      const result = spawnSync("bun", ["--no-env-file", "-e", script], {
+        cwd: dir,
+        env: {
+          ...childEnv,
+          WIRED_ENV_FILE: "selected.env",
+          WIRED_LOCAL_ROOT: localRoot,
+        },
+        encoding: "utf8",
+      });
+      expect(result.stderr).toBe("");
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout.trim())).toEqual({
+        host: "selected.example",
+        username: "selected-user",
+        password: "selected-pass",
+        insecure: false,
+        localRoot,
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("rejects a missing explicit WIRED_ENV_FILE", () => {
     expect(() =>
       loadConfig(

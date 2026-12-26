@@ -83,6 +83,7 @@ function loadDotEnvFallback(env: NodeJS.ProcessEnv): void {
       const current = env[key];
       if (current === undefined || current === defaults[key]) env[key] = value;
     }
+    return;
   }
   for (const file of defaultFiles) {
     const values = parseEnvFile(file);

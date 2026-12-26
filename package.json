@@ -1,6 +1,6 @@
 {
   "name": "wired-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "MCP server for the Wired 1.1 protocol",
   "private": true,
   "type": "module",
@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "bun run src/main.ts",
-    "build": "bun build src/main.ts --compile --outfile dist/wired-mcp",
+    "build": "bun build src/main.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile dist/wired-mcp",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "test:e2e": "bun run scripts/e2e.ts"
