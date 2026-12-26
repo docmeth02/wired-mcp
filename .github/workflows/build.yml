@@ -75,7 +75,7 @@ jobs:
   build-macos:
     name: Build macOS binaries
     needs: check
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
