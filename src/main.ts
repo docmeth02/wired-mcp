@@ -72,10 +72,10 @@ function main(): void {
   });
 
   const transport = new StdioServerTransport();
+  client.start();
   void (async () => {
     try {
       await server.connect(transport);
-      client.start();
     } catch (error) {
       logWarn("Failed to start MCP server", error);
       process.exit(1);

@@ -170,7 +170,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     {
       title: "Wired status",
       description:
-        "Current Wired connection state, server info, your uid/profile, named privileges, users, chats/topics and event cursor. Set refresh=true to re-request PRIVILEGES and the public WHO list. Works while disconnected.",
+        "Current Wired connection state, server info, your uid/profile, named privileges, users, chats/topics and event cursor. Waits briefly for an in-progress initial connection before returning. Set refresh=true to re-request PRIVILEGES and the public WHO list. Works while disconnected.",
       inputSchema: {
         refresh: z.boolean().optional().describe("Re-fetch privileges and public user list from the server"),
       },
@@ -182,6 +182,12 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
           await ensureReady(client, extra as ExtraLike);
           await client.refreshPrivileges();
           await client.who(PUBLIC_CHAT);
+        } else if (!client.isReady) {
+          try {
+            await client.waitUntilReady(2000, extra?.signal);
+          } catch {
+            // Report the current snapshot when not connected quickly enough, auth failed, or disconnected.
+          }
         }
         return jsonResult(client.statusSnapshot());
       }),

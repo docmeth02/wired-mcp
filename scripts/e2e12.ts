@@ -122,7 +122,7 @@ try {
   rootDir = await mkdtemp(path.join(tmpdir(), "wired-e2e12-"));
   rpc = await connectRpc({ WIRED_LOCAL_ROOT: rootDir });
   step("status/negotiation");
-  const status = await rpc.call<any>("wired_status", { refresh: true });
+  const status = await rpc.call<any>("wired_status");
   check(status.connection.state === "ready", "not ready");
   check(status.protocol?.version === "1.2" && status.protocol.extended === true, "Wired 1.2 was not negotiated");
   for (const required of ["entries", "style", "change", "rights", "account", "page", "transfers"]) {

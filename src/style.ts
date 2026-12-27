@@ -116,12 +116,14 @@ export function isValidLinkAddress(value: string): boolean {
 }
 
 function parseStyleToken(token: string): StyleRange | undefined {
-  const parts = token.split(":");
-  if (parts.length < 2 || parts.length > 3) return undefined;
-  const kind = parts[0] as StyleKind;
+  const firstColon = token.indexOf(":");
+  if (firstColon <= 0) return undefined;
+  const secondColon = token.indexOf(":", firstColon + 1);
+  const kind = token.slice(0, firstColon) as StyleKind;
   if (!STYLE_KINDS.includes(kind)) return undefined;
-  const argument = parts.length === 3 ? parts[2] : undefined;
-  if (!argument && parts.length === 3) return undefined;
+  const rangePart = secondColon === -1 ? token.slice(firstColon + 1) : token.slice(firstColon + 1, secondColon);
+  const argument = secondColon === -1 ? undefined : token.slice(secondColon + 1);
+  if (argument === "") return undefined;
   let depth: number | undefined;
   switch (kind) {
     case "color":
@@ -137,9 +139,9 @@ function parseStyleToken(token: string): StyleRange | undefined {
       else return undefined;
       break;
     default:
-      if (parts.length === 3) return undefined;
+      if (argument !== undefined) return undefined;
   }
-  const rangeParts = parts[1].split(",");
+  const rangeParts = rangePart.split(",");
   if (rangeParts.length !== 2) return undefined;
   if (!rangeParts.every((part) => /^\d{1,7}$/.test(part))) return undefined;
   const start = Number(rangeParts[0]);
