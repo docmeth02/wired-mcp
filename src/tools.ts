@@ -4,11 +4,13 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { MAX_TEXT_BYTES, PUBLIC_CHAT, FILE_TYPE_NAMES } from "./constants.ts";
 import type { WiredClient } from "./client.ts";
+import { prepareText, requirePermission, styleAttributes } from "./access.ts";
 import { guessMimeType, passwordToken } from "./checksum.ts";
 import { encodeCommand } from "./encoding.ts";
-import { WiredError, serializeError, toErrorMessage } from "./errors.ts";
+import { WiredError, outcomeUnknownPayload, serializeError, toErrorMessage } from "./errors.ts";
 import type { LocalSandbox } from "./local-files.ts";
 import { emptyPrivileges, encodePrivileges, mergePrivileges, type Privileges } from "./privileges.ts";
+import { encodeRightsChanges } from "./rights.ts";
 import { normalizeRemotePath, remoteBasename } from "./remote-path.ts";
 import { downloadFile, uploadFile, type TransferProgress } from "./transfers.ts";
 
@@ -30,6 +32,12 @@ function jsonResult(data: unknown, extraContent: CallToolResult["content"] = [])
 }
 
 function errorResult(error: unknown): CallToolResult {
+  const outcome = outcomeUnknownPayload(error);
+  if (outcome) {
+    return {
+      content: [{ type: "text", text: JSON.stringify(outcome, null, 2) }],
+    };
+  }
   const serialized = serializeError(error);
   return {
     isError: true,
@@ -138,12 +146,21 @@ const privilegePatchShape = {
   "change-topic": z.boolean().optional(),
 };
 
-function describeAccount(account: { name: string; group?: string; password?: string; privileges: Privileges }) {
+function describeAccount(account: {
+  name: string;
+  group?: string;
+  password?: string;
+  privileges: Privileges;
+  rights?: { settings: Record<string, boolean | null>; effective: string[]; raw?: { rights?: string; effective?: string } };
+  inviter?: string;
+}) {
   return {
     name: account.name,
     ...(account.group !== undefined ? { group: account.group } : {}),
     password_set: Boolean(account.password),
     privileges: account.privileges,
+    ...(account.rights !== undefined ? { rights: account.rights } : {}),
+    ...(account.inviter !== undefined ? { inviter: account.inviter } : {}),
   };
 }
 
@@ -175,13 +192,56 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     {
       title: "Wired session control",
       description:
-        "Force a fresh connection with action=reconnect (waits until logged in and synced) or close the connection with action=disconnect (disables automatic reconnect until reconnect is called).",
+        "Force a fresh connection with action=reconnect (waits until logged in and synced), close the connection with action=disconnect (disables automatic reconnect until reconnect is called), or action=accept_certificate to replace a mismatched pinned TLS certificate after showing old/new SHA-256 fingerprints to the user and receiving explicit confirmation through MCP elicitation. Never accepts automatically.",
       inputSchema: {
-        action: z.enum(["reconnect", "disconnect"]).describe("Session operation"),
+        action: z.enum(["reconnect", "disconnect", "accept_certificate"]).describe("Session operation"),
       },
     },
     async (args) =>
       runTool(async () => {
+        if (args.action === "accept_certificate") {
+          const mismatch = client.tlsMismatch;
+          if (!mismatch) {
+            throw new WiredError("NO_CERTIFICATE_MISMATCH", "There is no pending TLS certificate mismatch to accept");
+          }
+          const message =
+            `Wired server ${client.config.host}:${client.config.port} presented a different TLS certificate.\n` +
+            `Previously pinned SHA-256: ${mismatch.expected}\n` +
+            `New certificate SHA-256: ${mismatch.actual}\n` +
+            `Accept this new certificate and replace the saved pin?`;
+          let result;
+          try {
+            result = await server.server.elicitInput({
+              message,
+              requestedSchema: {
+                type: "object",
+                properties: {
+                  accept: {
+                    type: "boolean",
+                    title: "Accept the new certificate fingerprint",
+                    description: "Only accept after verifying the new SHA-256 fingerprint out of band if possible.",
+                  },
+                },
+                required: ["accept"],
+              },
+            });
+          } catch (error) {
+            throw new WiredError(
+              "USER_CONFIRMATION_UNAVAILABLE",
+              `The MCP client could not ask the user to confirm the certificate: ${toErrorMessage(error)}. Edit the configured fingerprint manually instead.`,
+            );
+          }
+          if (result.action !== "accept" || (result.content as Record<string, unknown> | undefined)?.accept !== true) {
+            throw new WiredError("CERTIFICATE_NOT_ACCEPTED", "The user did not accept the new TLS certificate fingerprint");
+          }
+          const trusted = await client.trustCertificate(mismatch.actual);
+          return jsonResult({
+            accepted: true,
+            fingerprint_sha256: mismatch.actual,
+            persisted_to: trusted.persisted_to,
+            status: client.statusSnapshot(),
+          });
+        }
         if (args.action === "disconnect") {
           await client.disconnect();
           return jsonResult(client.statusSnapshot());
@@ -292,6 +352,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
         ) {
           throw new WiredError("INVALID_ARGUMENT", "Provide at least one of nick, status, icon, icon_image_path");
         }
+        requirePermission(client, "write", "wired_profile");
         await ensureReady(client, extra as ExtraLike);
         let imageBytes: Buffer | undefined;
         let imageBase64: string | undefined;
@@ -301,18 +362,17 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
           if (imageBytes.length === 0) throw new WiredError("INVALID_ARGUMENT", "Icon image file is empty");
           imageBase64 = imageBytes.toString("base64");
         }
-        if (args.status !== undefined && Buffer.byteLength(args.status, "utf8") > MAX_TEXT_BYTES) {
-          throw new WiredError("INVALID_ARGUMENT", `status exceeds ${MAX_TEXT_BYTES} bytes`);
-        }
+        const nickname = args.nick !== undefined ? prepareText(client, args.nick, "nick", { kind: "line" }) : undefined;
+        const status = args.status !== undefined ? prepareText(client, args.status, "status", { kind: "line", allowEmpty: true }) : undefined;
         const desired = client.getDesiredProfile();
         const self = client.selfUid !== undefined ? client.users.get(client.selfUid) : undefined;
         const iconId = args.icon ?? desired.icon ?? self?.icon ?? 0;
         const planned: { command: string; args: string[]; label: string }[] = [];
-        if (args.nick !== undefined) {
-          planned.push({ command: "NICK", args: [args.nick], label: "nick" });
+        if (nickname !== undefined) {
+          planned.push({ command: "NICK", args: [nickname], label: "nick" });
         }
-        if (args.status !== undefined) {
-          planned.push({ command: "STATUS", args: [args.status], label: "status" });
+        if (status !== undefined) {
+          planned.push({ command: "STATUS", args: [status], label: "status" });
         }
         if (imageBase64 !== undefined) {
           planned.push({ command: "ICON", args: [String(iconId), imageBase64], label: "icon" });
@@ -326,16 +386,16 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
           updated.push(item.label);
         }
         client.rememberProfile({
-          ...(args.nick !== undefined ? { nick: args.nick } : {}),
-          ...(args.status !== undefined ? { status: args.status } : {}),
+          ...(nickname !== undefined ? { nick: nickname } : {}),
+          ...(status !== undefined ? { status } : {}),
           ...(args.icon !== undefined || imageBase64 !== undefined ? { icon: iconId } : {}),
           ...(imageBase64 !== undefined ? { iconImageBase64: imageBase64 } : {}),
         });
         if (client.selfUid !== undefined) {
           const cached = client.users.get(client.selfUid);
           if (cached) {
-            if (args.nick !== undefined) cached.nick = args.nick;
-            if (args.status !== undefined) cached.status = args.status;
+            if (nickname !== undefined) cached.nick = nickname;
+            if (status !== undefined) cached.status = status;
             if (args.icon !== undefined || imageBase64 !== undefined) cached.icon = iconId;
             if (imageBytes !== undefined) {
               client.images.set(client.selfUid, imageBytes);
@@ -353,30 +413,34 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     {
       title: "Send chat message",
       description:
-        "Send a chat message or action (ME) to a chat you are in. Multi-line messages are split by the server into separate events/chat lines. Success means the server accepted the command without an error (PING fence); the echoed chat message arrives as a `chat`/`action` event.",
+        "Send a chat message or action (ME) to a chat you are in. On Wired 1.2 sessions style adds formatted text ranges; Wired 2.1 without a higher lines parameter accepts one line (line breaks get 542), while 1.1 servers split multi-line messages. Success means the server accepted the command; the echoed message arrives as a `chat`/`action` event. Requires WIRED_ALLOW_WRITE=1.",
       inputSchema: {
         chat_id: z.number().int().positive().describe("Chat id (public chat is 1)"),
         message: z.string().min(1).describe("Message text"),
         kind: z.enum(["say", "me"]).optional().describe("say (default) or me (action)"),
+        style: z.string().optional().describe("Wired 1.2 formatted-text style attribute, e.g. bold:0,4 link:5,12:https://example.org"),
       },
     },
     async (args, extra) =>
       runTool(async () => {
+        requirePermission(client, "write", "wired_send");
         await ensureReady(client, extra as ExtraLike);
         const kind = args.kind ?? "say";
-        enforceText(args.message, "message");
-        const lines = args.message.split(/[\r\n]/).filter((line) => line.length > 0);
+        const message = prepareText(client, args.message, "message");
+        const attrs = styleAttributes(client, message, args.style);
+        const lines = message.split(/[\r\n]/).filter((line) => line.length > 0);
         if (lines.length === 0) throw new WiredError("INVALID_ARGUMENT", "Message has no non-empty lines");
         const chat = client.chats.get(args.chat_id);
         if (!chat || client.selfUid === undefined || !chat.members.has(client.selfUid)) {
           throw new WiredError("NOT_IN_CHAT", `You are not a member of chat ${args.chat_id}; join it first`);
         }
-        await client.fence(kind === "me" ? "ME" : "SAY", [String(args.chat_id), args.message]);
+        const sent = await client.sendChat(args.chat_id, message, kind, attrs);
         return jsonResult({
           accepted: true,
           chat_id: args.chat_id,
           kind,
           lines: lines.length,
+          ...(sent.id !== undefined ? { id: sent.id } : {}),
         });
       }),
   );
@@ -385,17 +449,19 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     "wired_dm",
     {
       title: "Send private message",
-      description: "Send a private message (MSG) to a connected user. The recipient receives it as a private_message event.",
+      description: "Send a private message (MSG) to a connected user. On Wired 1.2 style adds formatting. Requires WIRED_ALLOW_WRITE=1.",
       inputSchema: {
         user_id: z.number().int().positive().describe("Recipient user id"),
         message: z.string().min(1).describe("Message text"),
+        style: z.string().optional().describe("Wired 1.2 style attribute"),
       },
     },
     async (args, extra) =>
       runTool(async () => {
+        requirePermission(client, "write", "wired_dm");
         await ensureReady(client, extra as ExtraLike);
-        enforceText(args.message, "message");
-        await client.fence("MSG", [String(args.user_id), args.message]);
+        const message = prepareText(client, args.message, "message");
+        await client.sendPrivate(args.user_id, message, styleAttributes(client, message, args.style));
         return jsonResult({ accepted: true, user_id: args.user_id });
       }),
   );
@@ -405,12 +471,13 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     {
       title: "Chat rooms and private chats",
       description:
-        "Chat room operations. action=who: list members of a joined chat plus cached topic (WHO). action=create_private: create a private chat (PRIVCHAT) and return its chat_id. action=invite: invite user_id to chat_id (INVITE; order user, chat). action=join: accept/join a chat (JOIN), then fetches WHO if joined. action=leave: leave a private chat (LEAVE). action=decline: decline a private chat invitation (DECLINE). action=set_topic: set the topic of chat_id (TOPIC).",
+        "Chat room operations. action=who: list members of a joined chat plus cached topic (WHO). action=create_private: create a private chat (PRIVCHAT) and return its chat_id. action=invite: invite user_id to chat_id (INVITE; order user, chat). action=join: accept/join a chat (JOIN), then fetches WHO if joined. action=leave: leave a private chat (LEAVE). action=decline: decline a private chat invitation (DECLINE). action=set_topic: set the topic of chat_id (TOPIC), optionally with Wired 1.2 style. Write actions need WIRED_ALLOW_WRITE=1.",
       inputSchema: {
         action: z.enum(["who", "create_private", "invite", "join", "leave", "decline", "set_topic"]).describe("Room operation"),
         chat_id: z.number().int().positive().optional().describe("Chat id"),
         user_id: z.number().int().positive().optional().describe("User id for invite"),
         topic: z.string().optional().describe("Topic text for set_topic"),
+        style: z.string().optional().describe("Wired 1.2 style attribute for set_topic"),
       },
     },
     async (args, extra) =>
@@ -426,6 +493,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
             members: users.map((user) => client.userView(user)),
           });
         }
+        requirePermission(client, "write", `wired_rooms.${args.action}`);
         if (args.action === "create_private") {
           const chatId = await client.privChat();
           const chat = client.chats.get(chatId);
@@ -461,7 +529,19 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
               members: users.map((user) => client.userView(user)),
             });
           }
-          await client.fence("JOIN", [String(chatId)]);
+          try {
+            await client.fence("JOIN", [String(chatId)]);
+          } catch (error) {
+            if (error instanceof WiredError && Number(error.serverCode ?? error.code) === 540) {
+              return jsonResult({
+                accepted: true,
+                chat_id: chatId,
+                joined: false,
+                note: "Server refused JOIN (unknown/expired chat). No membership was added.",
+              });
+            }
+            throw error;
+          }
           const users = await client.probeWho(chatId);
           if (users === null) {
             return jsonResult({
@@ -498,21 +578,21 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
           return jsonResult({ accepted: true, chat_id: chatId });
         }
         const chatId = needInt(args.chat_id, "chat_id", "set_topic");
-        const topic = needString(args.topic, "topic", "set_topic");
-        if (Buffer.byteLength(topic, "utf8") > MAX_TEXT_BYTES) {
-          throw new WiredError("INVALID_ARGUMENT", `topic exceeds ${MAX_TEXT_BYTES} bytes`);
-        }
+        const inputTopic = needString(args.topic, "topic", "set_topic");
+        const topic = prepareText(client, inputTopic, "topic", { kind: "line" });
+        const topicAttrs = styleAttributes(client, topic, args.style);
         if (chatId !== PUBLIC_CHAT) {
           const chat = client.chats.get(chatId);
           if (!chat || client.selfUid === undefined || !chat.members.has(client.selfUid)) {
             throw new WiredError("NOT_IN_CHAT", `You are not a member of chat ${chatId}`);
           }
         }
-        await client.fence("TOPIC", [String(chatId), topic]);
+        const result = await client.setTopic(chatId, topic, topicAttrs);
         return jsonResult({
           accepted: true,
           chat_id: chatId,
           topic: client.chats.get(chatId)?.topic ?? topic,
+          ...(result.id !== undefined ? { id: result.id } : {}),
         });
       }),
   );
@@ -532,14 +612,15 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     },
     async (args, extra) =>
       runTool(async () => {
+        requirePermission(client, args.action === "broadcast" ? "write" : "delete", `wired_moderate.${args.action}`);
         await ensureReady(client, extra as ExtraLike);
-        enforceText(args.message, "message");
+        const message = prepareText(client, args.message, "message");
         if (args.action === "broadcast") {
-          await client.fence("BROADCAST", [args.message]);
+          await client.fence("BROADCAST", [message]);
           return jsonResult({ accepted: true, action: "broadcast" });
         }
         const userId = needInt(args.user_id, "user_id", args.action);
-        await client.fence(args.action === "kick" ? "KICK" : "BAN", [String(userId), args.message]);
+        await client.fence(args.action === "kick" ? "KICK" : "BAN", [String(userId), message]);
         return jsonResult({ accepted: true, action: args.action, user_id: userId });
       }),
   );
@@ -639,6 +720,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     },
     async (args, extra) =>
       runTool(async () => {
+        requirePermission(client, "write", "wired_upload");
         await ensureReady(client, extra as ExtraLike);
         const result = await uploadFile(client, sandbox, {
           localPath: args.local_path,
@@ -661,6 +743,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     },
     async (args, extra) =>
       runTool(async () => {
+        requirePermission(client, "write", "wired_folder");
         await ensureReady(client, extra as ExtraLike);
         const path = validateRemotePath(args.path);
         await client.fence("FOLDER", [path]);
@@ -680,6 +763,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     },
     async (args, extra) =>
       runTool(async () => {
+        requirePermission(client, "delete", "wired_delete");
         await ensureReady(client, extra as ExtraLike);
         const path = validateRemotePath(args.path);
         if (path === "/") throw new WiredError("INVALID_ARGUMENT", "Refusing to delete the server root");
@@ -701,6 +785,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     },
     async (args, extra) =>
       runTool(async () => {
+        requirePermission(client, "write", "wired_move");
         await ensureReady(client, extra as ExtraLike);
         const from = validateRemotePath(args.from);
         const to = validateRemotePath(args.to);
@@ -722,10 +807,12 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     },
     async (args, extra) =>
       runTool(async () => {
+        requirePermission(client, "write", "wired_comment");
         await ensureReady(client, extra as ExtraLike);
         const path = validateRemotePath(args.path);
-        await client.fence("COMMENT", [path, args.comment]);
-        return jsonResult({ accepted: true, path, comment: args.comment });
+        const comment = prepareText(client, args.comment, "comment", { allowEmpty: true });
+        await client.fence("COMMENT", [path, comment]);
+        return jsonResult({ accepted: true, path, comment });
       }),
   );
 
@@ -741,6 +828,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     },
     async (args, extra) =>
       runTool(async () => {
+        requirePermission(client, "write", "wired_type");
         await ensureReady(client, extra as ExtraLike);
         const path = validateRemotePath(args.path);
         if (path === "/") throw new WiredError("INVALID_ARGUMENT", "Refusing to change the server root type");
@@ -769,11 +857,13 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
           return jsonResult({ items });
         }
         if (action === "post") {
-          const message = needString(args.message, "message", "post");
-          enforceText(message, "message");
+          requirePermission(client, "write", "wired_news.post");
+          const rawMessage = needString(args.message, "message", "post");
+          const message = prepareText(client, rawMessage, "message");
           await client.fence("POST", [message]);
           return jsonResult({ accepted: true, action: "post" });
         }
+        requirePermission(client, "delete", "wired_news.clear");
         await client.fence("CLEARNEWS", []);
         return jsonResult({ accepted: true, action: "clear" });
       }),
@@ -784,7 +874,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     {
       title: "Account administration",
       description:
-        "User/group account management. Actions: list_users (USERS), list_groups (GROUPS), read_user (READUSER), read_group (READGROUP), create_user (CREATEUSER), edit_user (EDITUSER), delete_user (DELETEUSER), create_group (CREATEGROUP), edit_group (EDITGROUP), delete_group (DELETEGROUP). Privileges are named fields; omitted privileges on edit keep existing values (merged from READ*), omitted on create default to false/0. password is plaintext and hashed client-side to the Wired SHA-1 token; omitted keeps existing on edit, empty string clears it; never logged/returned. Requires appropriate account privileges; server errors (513/514/516) are returned.",
+        "User/group account management. Actions: list_users (USERS), list_groups (GROUPS), read_user (READUSER), read_group (READGROUP), create_user (CREATEUSER), edit_user (EDITUSER), delete_user (DELETEUSER), create_group (CREATEGROUP), edit_group (EDITGROUP), delete_group (DELETEGROUP). Privileges are named fields; omitted privileges on edit keep existing values (merged from READ*), omitted on create default to false/0. On Wired 1.2 rights optionally patches named rights: true sets 1, false sets 0, null derives again (only sent rights are changed). delete_entries=true (DELETEUSER entries=1) requires change capability and deletes entries/place. password is plaintext and hashed client-side to the Wired SHA-1 token; omitted keeps existing on edit, empty string clears it; never logged/returned. Requires appropriate account privileges; writing/rights changes need WIRED_ALLOW_RIGHTS=1 and account deletion also needs WIRED_ALLOW_DELETE=1.",
       inputSchema: {
         action: z
           .enum([
@@ -804,91 +894,120 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
         password: z.string().optional().describe("Plaintext password for create/edit; empty clears on edit; omit to keep on edit"),
         group: z.string().optional().describe("Group name for user account (empty string = no group)"),
         privileges: z.object(privilegePatchShape).optional().describe("Privilege fields to set"),
+        rights: z.record(z.string(), z.union([z.boolean(), z.null()])).optional().describe("Named rights patch: true=1, false=0, null=derive again; Wired 1.2 rights capability"),
+        delete_entries: z.boolean().optional().describe("For delete_user: also delete entries (Wired 1.2 change capability)"),
       },
       annotations: { destructiveHint: true },
     },
     async (args, extra) =>
       runTool(async () => {
+        const action = args.action;
+        const needsRights = ["create_user", "edit_user", "delete_user", "create_group", "edit_group", "delete_group"].includes(action);
+        if (needsRights) requirePermission(client, "rights", `wired_accounts.${action}`);
+        if (action === "delete_user" || action === "delete_group") {
+          requirePermission(client, "delete", `wired_accounts.${action}`);
+        }
         await ensureReady(client, extra as ExtraLike);
-        switch (args.action) {
+        const rightsAttributes = (): Array<[string, string]> => {
+          if (args.rights === undefined) return [];
+          if (!client.hasCapability("rights")) {
+            throw new WiredError("CAPABILITY_UNAVAILABLE", "Server did not grant Wired 1.2 rights capability");
+          }
+          const encoded = encodeRightsChanges(args.rights);
+          return encoded !== undefined ? [["rights", encoded]] : [];
+        };
+        switch (action) {
           case "list_users":
             return jsonResult({ users: await client.userNames() });
           case "list_groups":
             return jsonResult({ groups: await client.groupNames() });
           case "read_user": {
-            const name = needString(args.name, "name", args.action);
+            const name = needString(args.name, "name", action);
             const account = await client.readUser(name);
             return jsonResult(describeAccount(account));
           }
           case "read_group": {
-            const name = needString(args.name, "name", args.action);
+            const name = needString(args.name, "name", action);
             const account = await client.readGroup(name);
-            return jsonResult({ name: account.name, privileges: account.privileges });
+            return jsonResult({ name: account.name, privileges: account.privileges, ...(account.rights ? { rights: account.rights } : {}) });
           }
           case "create_user": {
-            const name = needString(args.name, "name", args.action);
+            const name = needString(args.name, "name", action);
             if (!name) throw new WiredError("INVALID_ARGUMENT", "name must not be empty");
             const privileges = mergePrivileges(emptyPrivileges(), args.privileges ?? {});
             const passwordField = args.password ? passwordToken(args.password) : "";
             const group = args.group ?? "";
             const wire = [name, passwordField, group, ...encodePrivileges(privileges)];
+            const attributes = rightsAttributes();
             encodeCommand("CREATEUSER", wire);
-            await client.fence("CREATEUSER", wire);
+            await client.fence("CREATEUSER", wire, attributes);
             return jsonResult({
               accepted: true,
-              action: args.action,
+              action,
               name,
               group,
               password_set: passwordField !== "",
               privileges,
+              ...(args.rights !== undefined ? { rights_changes: args.rights } : {}),
             });
           }
           case "edit_user": {
-            const name = needString(args.name, "name", args.action);
+            const name = needString(args.name, "name", action);
             const existing = await client.readUser(name);
             const privileges = mergePrivileges(existing.privileges, args.privileges ?? {});
             const passwordField = args.password === undefined ? existing.password : passwordToken(args.password);
             const group = args.group === undefined ? existing.group : args.group;
             const wire = [name, passwordField, group, ...encodePrivileges(privileges)];
+            const attributes = rightsAttributes();
             encodeCommand("EDITUSER", wire);
-            await client.fence("EDITUSER", wire);
+            await client.fence("EDITUSER", wire, attributes);
             return jsonResult({
               accepted: true,
-              action: args.action,
+              action,
               name,
               group,
               password_changed: args.password !== undefined,
               password_set: passwordField !== "",
               privileges,
+              ...(args.rights !== undefined ? { rights_changes: args.rights } : {}),
             });
           }
           case "delete_user": {
-            const name = needString(args.name, "name", args.action);
-            await client.fence("DELETEUSER", [name]);
-            return jsonResult({ accepted: true, action: args.action, name });
+            const name = needString(args.name, "name", action);
+            const attributes: Array<[string, string]> = [];
+            if (args.delete_entries) {
+              if (!client.hasCapability("change")) {
+                throw new WiredError("CAPABILITY_UNAVAILABLE", "Server did not grant Wired 1.2 change capability");
+              }
+              attributes.push(["entries", "1"]);
+            }
+            await client.fence("DELETEUSER", [name], attributes.length > 0 ? attributes : undefined);
+            return jsonResult({ accepted: true, action, name, ...(args.delete_entries ? { entries_deleted: true } : {}) });
           }
           case "create_group": {
-            const name = needString(args.name, "name", args.action);
+            const name = needString(args.name, "name", action);
             if (!name) throw new WiredError("INVALID_ARGUMENT", "name must not be empty");
             const privileges = mergePrivileges(emptyPrivileges(), args.privileges ?? {});
             const wire = [name, ...encodePrivileges(privileges)];
+            const attributes = rightsAttributes();
             encodeCommand("CREATEGROUP", wire);
-            await client.fence("CREATEGROUP", wire);
-            return jsonResult({ accepted: true, action: args.action, name, privileges });
+            await client.fence("CREATEGROUP", wire, attributes);
+            return jsonResult({ accepted: true, action, name, privileges, ...(args.rights !== undefined ? { rights_changes: args.rights } : {}) });
           }
           case "edit_group": {
-            const name = needString(args.name, "name", args.action);
+            const name = needString(args.name, "name", action);
             const existing = await client.readGroup(name);
             const privileges = mergePrivileges(existing.privileges, args.privileges ?? {});
             const wire = [name, ...encodePrivileges(privileges)];
+            const attributes = rightsAttributes();
             encodeCommand("EDITGROUP", wire);
-            await client.fence("EDITGROUP", wire);
-            return jsonResult({ accepted: true, action: args.action, name, privileges });
+            await client.fence("EDITGROUP", wire, attributes);
+            return jsonResult({ accepted: true, action, name, privileges, ...(args.rights !== undefined ? { rights_changes: args.rights } : {}) });
           }
           case "delete_group": {
-            const name = needString(args.name, "name", args.action);
+            const name = needString(args.name, "name", action);
             await client.fence("DELETEGROUP", [name]);
-            return jsonResult({ accepted: true, action: args.action, name });
+            return jsonResult({ accepted: true, action, name });
           }
         }
       }),

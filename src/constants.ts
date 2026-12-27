@@ -91,6 +91,13 @@ export const ERROR_NAMES: Record<number, string> = {
   521: "File or Directory Exists",
   522: "Checksum Mismatch",
   523: "Queue Limit Exceeded",
+  540: "Not Found",
+  541: "Too Many Requests",
+  542: "Content Refused",
+  543: "Invalid Invitation",
+  544: "Registration Closed",
+  545: "Waiting For Approval",
+  546: "Too Late",
 };
 
 export const FILE_TYPE_NAMES: Record<number, string> = {

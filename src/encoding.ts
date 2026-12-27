@@ -31,21 +31,67 @@ export function assertSafeField(value: unknown, what: string): string {
   return value;
 }
 
-export function encodeCommand(name: string, args: string[] = []): Buffer {
+export type OutgoingAttribute = [string, string];
+
+function encodeCommandBody(
+  name: string,
+  args: string[],
+  attributes?: OutgoingAttribute[],
+): string {
   if (!/^[A-Z]+$/.test(name)) {
     throw new WiredError("INVALID_ARGUMENT", `Invalid command name: ${name}`);
   }
   let text = name;
-  if (args.length > 0) {
-    const fields = args.map((arg, index) => assertSafeField(arg, `${name} argument ${index + 1}`));
+  const fields = args.map((arg, index) => assertSafeField(arg, `${name} argument ${index + 1}`));
+  const attrFields = (attributes ?? []).map(([key, value]) => {
+    if (!/^[a-z0-9-]+$/.test(key)) throw new WiredError("INVALID_ARGUMENT", `Invalid attribute key: ${key}`);
+    if (typeof value !== "string" || value.includes("\0") || value.includes("\x04") || value.includes("\x1c")) {
+      throw new WiredError("INVALID_ARGUMENT", `Invalid attribute value for ${key}`);
+    }
+    return `${key}=${value}`;
+  });
+  if (fields.length > 0) {
     text += " " + fields.join(FS_CHAR);
+    if (attrFields.length > 0) text += FS_CHAR + attrFields.join(FS_CHAR);
+  } else if (attrFields.length > 0) {
+    // Commands without positional fields use "first-attributes": SP attribute...
+    text += " " + attrFields.join(FS_CHAR);
   }
-  text += String.fromCharCode(EOT);
+  return text;
+}
+
+export function encodeCommand(
+  name: string,
+  args: string[] = [],
+  attributes?: OutgoingAttribute[],
+): Buffer {
+  const text = encodeCommandBody(name, args, attributes) + String.fromCharCode(EOT);
   const buffer = Buffer.from(text, "utf8");
   if (buffer.length > MAX_OUTBOUND_FRAME) {
     throw new WiredError(
       "FRAME_TOO_LARGE",
       `Encoded ${name} frame is ${buffer.length} bytes; server limit is ${MAX_OUTBOUND_FRAME}`,
+    );
+  }
+  return buffer;
+}
+
+/** Encode a tagged Wired 1.2 command: @<tag> <command> EOT. */
+export function encodeTaggedCommand(
+  tag: string,
+  name: string,
+  args: string[] = [],
+  attributes?: OutgoingAttribute[],
+): Buffer {
+  if (!/^[1-9]\d{0,8}$/.test(tag)) {
+    throw new WiredError("INVALID_ARGUMENT", `Invalid command tag: ${tag}`);
+  }
+  const text = `@${tag} ` + encodeCommandBody(name, args, attributes) + String.fromCharCode(EOT);
+  const buffer = Buffer.from(text, "utf8");
+  if (buffer.length > MAX_OUTBOUND_FRAME) {
+    throw new WiredError(
+      "FRAME_TOO_LARGE",
+      `Encoded tagged ${name} frame is ${buffer.length} bytes; server limit is ${MAX_OUTBOUND_FRAME}`,
     );
   }
   return buffer;

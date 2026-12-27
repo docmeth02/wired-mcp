@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,10 +12,12 @@ export interface WiredConfig {
   username: string;
   password: string;
   localRoot: string;
+  envFile?: string;
   tls: {
     caFile?: string;
     ca?: string;
     fingerprintSha256?: string;
+    fingerprintFile?: string;
     insecure: boolean;
     serverName?: string;
   };
@@ -29,6 +31,11 @@ export interface WiredConfig {
   commandTimeoutMs: number;
   transferIdleTimeoutMs: number;
   debug: boolean;
+  permissions: {
+    write: boolean;
+    delete: boolean;
+    rights: boolean;
+  };
 }
 
 function parseEnvFile(envFile: string): Record<string, string> | undefined {
@@ -56,7 +63,7 @@ function parseEnvFile(envFile: string): Record<string, string> | undefined {
   return values;
 }
 
-function loadDotEnvFallback(env: NodeJS.ProcessEnv): void {
+function loadDotEnvFallback(env: NodeJS.ProcessEnv): string | undefined {
   const moduleRoot = fileURLToPath(new URL("..", import.meta.url));
   const defaultFiles = [path.resolve(process.cwd(), ".env"), path.join(moduleRoot, ".env")];
   const selectedName = env.WIRED_ENV_FILE?.trim();
@@ -83,15 +90,18 @@ function loadDotEnvFallback(env: NodeJS.ProcessEnv): void {
       const current = env[key];
       if (current === undefined || current === defaults[key]) env[key] = value;
     }
-    return;
+    return selectedPath;
   }
+  let loadedPath: string | undefined;
   for (const file of defaultFiles) {
     const values = parseEnvFile(file);
     if (!values) continue;
+    loadedPath ??= file;
     for (const [key, value] of Object.entries(values)) {
       if (env[key] === undefined) env[key] = value;
     }
   }
+  return loadedPath;
 }
 
 function parseBool(value: string | undefined): boolean {
@@ -145,7 +155,7 @@ export function normalizeFingerprint(value: string | undefined): string | undefi
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, options?: { loadDotEnv?: boolean }): WiredConfig {
-  if (options?.loadDotEnv) loadDotEnvFallback(env);
+  const envFile = options?.loadDotEnv ? loadDotEnvFallback(env) : undefined;
 
   const rawUrl = env.WIRED_SERVER_URL ?? "";
   const { host, port } = parseServerUrl(rawUrl);
@@ -176,6 +186,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, options?: { loa
   );
   mkdirSync(localRoot, { recursive: true });
 
+  const fingerprintFile = env.WIRED_TLS_FINGERPRINT_FILE?.trim() || undefined;
+  let fingerprintRaw = env.WIRED_TLS_FINGERPRINT;
+  if (fingerprintFile) {
+    try {
+      fingerprintRaw = readFileSync(fingerprintFile, "utf8");
+    } catch (error) {
+      throw new WiredError("CONFIG_ERROR", `Cannot read WIRED_TLS_FINGERPRINT_FILE: ${(error as Error).message}`);
+    }
+  }
+
   const heartbeatMs = parseIntEnv(env, "WIRED_HEARTBEAT_MS", 30000, 0, 3600000);
   const keepActiveMs = parseIntEnv(env, "WIRED_KEEP_ACTIVE_MS", 0, 0, 3600000);
   const eventBuffer = parseIntEnv(env, "WIRED_EVENT_BUFFER", 1024, 16, 10000);
@@ -195,10 +215,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, options?: { loa
     username,
     password,
     localRoot,
+    ...(envFile ? { envFile } : {}),
     tls: {
       caFile,
       ca,
-      fingerprintSha256: normalizeFingerprint(env.WIRED_TLS_FINGERPRINT),
+      fingerprintSha256: normalizeFingerprint(fingerprintRaw),
+      ...(fingerprintFile ? { fingerprintFile } : {}),
       insecure: parseBool(env.WIRED_TLS_INSECURE),
       serverName: env.WIRED_SERVER_NAME?.trim() || undefined,
     },
@@ -212,5 +234,55 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, options?: { loa
     commandTimeoutMs,
     transferIdleTimeoutMs,
     debug: parseBool(env.WIRED_DEBUG),
+    permissions: {
+      write: parseBool(env.WIRED_ALLOW_WRITE),
+      delete: parseBool(env.WIRED_ALLOW_DELETE),
+      rights: parseBool(env.WIRED_ALLOW_RIGHTS),
+    },
   };
+}
+
+/** Persist an explicitly confirmed server certificate pin to the configured pin file or env file. */
+export function persistTlsFingerprint(config: WiredConfig, fingerprint: string): string {
+  const normalized = normalizeFingerprint(fingerprint);
+  if (!normalized) throw new WiredError("CONFIG_ERROR", "Invalid certificate fingerprint");
+  const target = config.tls.fingerprintFile ?? config.envFile;
+  if (!target) {
+    throw new WiredError(
+      "CONFIG_ERROR",
+      "No writable pin location: set WIRED_TLS_FINGERPRINT_FILE or WIRED_ENV_FILE before accepting a new certificate",
+    );
+  }
+  let mode = 0o600;
+  try {
+    mode = statSync(target).mode & 0o777;
+  } catch {
+    // New file.
+  }
+  if (config.tls.fingerprintFile) {
+    const temp = `${target}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(temp, `sha256:${normalized}\n`, { mode });
+    chmodSync(temp, mode);
+    renameSync(temp, target);
+    return target;
+  }
+  const original = readFileSync(target, "utf8");
+  const lines = original.split(/\r?\n/);
+  let replaced = false;
+  const updated = lines.map((line) => {
+    if (/^\s*WIRED_TLS_FINGERPRINT\s*=/.test(line)) {
+      replaced = true;
+      return `WIRED_TLS_FINGERPRINT=sha256:${normalized}`;
+    }
+    return line;
+  });
+  if (!replaced) {
+    if (updated.length > 0 && updated[updated.length - 1] === "") updated[updated.length - 1] = `WIRED_TLS_FINGERPRINT=sha256:${normalized}`;
+    else updated.push(`WIRED_TLS_FINGERPRINT=sha256:${normalized}`);
+  }
+  const temp = `${target}.tmp-${process.pid}-${Date.now()}`;
+  writeFileSync(temp, updated.join("\n"), { mode });
+  chmodSync(temp, mode);
+  renameSync(temp, target);
+  return target;
 }

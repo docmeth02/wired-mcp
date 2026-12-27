@@ -1,5 +1,7 @@
 import type { TLSSocket } from "node:tls";
 import type { Privileges } from "./privileges.ts";
+import type { AccountRights } from "./rights.ts";
+import type { StyleRange } from "./style.ts";
 
 export interface ServerInfo {
   appVersion: string;
@@ -9,6 +11,28 @@ export interface ServerInfo {
   startTime: string;
   filesCount: number;
   filesSize: number;
+}
+
+export interface AgreementParameters {
+  protocol: string;
+  command: number;
+  text: number;
+  register?: string;
+  store?: string;
+  history?: number;
+  latest?: number;
+  edit?: number;
+  time?: string;
+  lines?: number;
+  styles?: number;
+  [key: string]: string | number | undefined;
+}
+
+export interface WireAgreement {
+  framework: string;
+  draft: string;
+  capabilities: Record<string, number>;
+  parameters: AgreementParameters;
 }
 
 export interface TransferInfo {
@@ -29,6 +53,8 @@ export interface UserInfo {
   icon?: number;
   status?: string;
   hasImage?: boolean;
+  member?: boolean;
+  extended?: boolean;
 }
 
 export interface ClientInfo extends UserInfo {
@@ -48,6 +74,10 @@ export interface ChatInfo {
   topicLogin?: string;
   topicIp?: string;
   topicTime?: string;
+  topicId?: string;
+  topicStyle?: string;
+  topicMember?: boolean;
+  topicStyles?: StyleRange[];
   members: Set<number>;
 }
 
@@ -82,17 +112,111 @@ export interface UserAccount {
   password: string;
   group: string;
   privileges: Privileges;
+  rights?: AccountRights;
+  inviter?: string;
 }
 
 export interface GroupAccount {
   name: string;
   privileges: Privileges;
+  rights?: AccountRights;
 }
 
 export interface TransferReady {
   path: string;
   offset: number;
   hash: string;
+  tag?: string;
+}
+
+export interface EntryInfo {
+  conversation: string;
+  id: string;
+  type: string;
+  time: string;
+  nick: string;
+  login: string;
+  text: string;
+  member?: boolean;
+  style?: string;
+  style_ranges?: StyleRange[];
+  reply?: string;
+  title?: string;
+  edited?: string;
+  deleted?: boolean;
+  replies?: number;
+  last?: string;
+  last_nick?: string;
+  last_time?: string;
+  unread?: number;
+  board?: string;
+}
+
+export interface AccessGrant {
+  kind: "user" | "group";
+  name: string;
+  read?: boolean | null;
+  topics?: boolean | null;
+  replies?: boolean | null;
+}
+
+export interface BoardInfo {
+  id: string;
+  name: string;
+  about?: string;
+  bulletin?: boolean;
+  news?: boolean;
+  public?: boolean;
+  write?: boolean;
+  answer?: boolean;
+  position?: number;
+  topics?: number;
+  last?: string;
+  unread?: number;
+  closed?: boolean;
+  access?: AccessGrant[];
+}
+
+export interface MarkerInfo {
+  conversation: string;
+  id: string;
+  unread: number;
+}
+
+export interface InvitationCodeInfo {
+  id: string;
+  creator: string;
+  created: string;
+  expires: string;
+  note?: string;
+  code?: string;
+}
+
+export interface StoredPageInfo {
+  id: string;
+  time: string;
+  nick: string;
+  login: string;
+  message: string;
+  member?: boolean;
+}
+
+export interface EntriesResult {
+  conversation: string;
+  entries: EntryInfo[];
+  more: boolean;
+}
+
+export interface BoardWriteResult {
+  accepted: boolean;
+  conversation: string;
+  entry?: EntryInfo;
+  id?: string;
+}
+
+export interface RegistrationResult {
+  registered: boolean;
+  login?: string;
 }
 
 export interface HubEvent {

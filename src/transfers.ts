@@ -285,6 +285,7 @@ export async function downloadFile(
     conn.dispose();
     if (!socket.destroyed) socket.destroy();
   }
+  await client.waitForTransferEnd(ready.tag, signal);
 
   progress({ phase: "verifying", transferred: total, total, message: "Verifying checksum" });
   const local = await wiredChecksumForFile(target.partPath);
@@ -405,6 +406,7 @@ export async function uploadFile(
     conn.dispose();
     if (!socket.destroyed) socket.destroy();
   }
+  await client.waitForTransferEnd(ready.tag, signal);
 
   progress({ phase: "verifying", transferred: size, total: size, message: "Verifying uploaded file" });
   const remote = await client.stat(remotePath);

@@ -1,3 +1,4 @@
+import type { ParsedAttributes } from "./attributes.ts";
 import { ERROR_NAMES } from "./constants.ts";
 
 export class WiredError extends Error {
@@ -30,6 +31,20 @@ export class WiredError extends Error {
       serverMessage: serverMessage || known,
     });
   }
+
+  /** A tagged command result code (211 code attribute), carrying retry seconds when present. */
+  static fromResult(code: number, attributes?: ParsedAttributes): WiredError {
+    const known = ERROR_NAMES[code];
+    const label = known ?? "Unknown Server Error";
+    const rawRetry = attributes?.values.retry;
+    const retry = rawRetry !== undefined && /^\d+$/.test(rawRetry) ? Number(rawRetry) : undefined;
+    const message = retry !== undefined ? `${code} ${label} (retry after ${retry}s)` : `${code} ${label}`;
+    return new WiredError(code, message, {
+      serverCode: code,
+      serverMessage: label,
+      details: retry !== undefined ? { retry } : attributes && attributes.entries.length > 0 ? attributes.values : undefined,
+    });
+  }
 }
 
 export function toErrorMessage(error: unknown): string {
@@ -57,4 +72,17 @@ export function serializeError(error: unknown): {
     return { code: "INTERNAL_ERROR", message: error.message };
   }
   return { code: "INTERNAL_ERROR", message: String(error) };
+}
+
+/** Shape returned to MCP callers when a mutating command was sent but its outcome is unknown. */
+export function outcomeUnknownPayload(error: unknown): Record<string, unknown> | undefined {
+  if (!(error instanceof WiredError) || error.code !== "OUTCOME_UNKNOWN") return undefined;
+  const details = error.details && typeof error.details === "object" ? (error.details as Record<string, unknown>) : {};
+  return {
+    outcome: "unknown",
+    may_have_applied: true,
+    retry_safe: false,
+    ...details,
+    message: error.message,
+  };
 }

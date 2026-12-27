@@ -2,14 +2,55 @@ import { createHash } from "node:crypto";
 import { isIP } from "node:net";
 import { performance } from "node:perf_hooks";
 import { connect as tlsConnect, type ConnectionOptions, type TLSSocket } from "node:tls";
-import { GS_CHAR, FILE_TYPE_NAMES, PUBLIC_CHAT, RS_CHAR } from "./constants.ts";
-import type { WiredConfig } from "./config.ts";
+import {
+  attrBoolean,
+  attrId64,
+  attrNumber,
+  parseAttributes,
+  type ParsedAttributes,
+} from "./attributes.ts";
+import { GS_CHAR, FILE_TYPE_NAMES, MAX_TEXT_BYTES, PUBLIC_CHAT, RS_CHAR } from "./constants.ts";
+import { persistTlsFingerprint, type WiredConfig } from "./config.ts";
 import { passwordToken } from "./checksum.ts";
-import { encodeCommand, FrameDecoder, parseWireMessage, numField, boolField, clientVersionString, type WireMessage } from "./encoding.ts";
+import {
+  encodeCommand,
+  encodeTaggedCommand,
+  FrameDecoder,
+  parseWireMessage,
+  numField,
+  boolField,
+  clientVersionString,
+  type OutgoingAttribute,
+  type WireMessage,
+} from "./encoding.ts";
 import { WiredError, toErrorMessage } from "./errors.ts";
 import { logDebug } from "./log.ts";
 import { parsePrivileges, type Privileges } from "./privileges.ts";
+import {
+  EXTENSION_OFFER,
+  isConversationRef,
+  normalizeConversationRef,
+  normalizeId64Input,
+  parseAccessAttribute,
+  parseAgreement,
+  parseBoardMessage,
+  parseConversationAdvance,
+  parseEntryMessage,
+  parseEntryRemoved,
+  parseInvitationCode,
+  parseMarker,
+  parseStoredPage,
+} from "./protocol.ts";
+import {
+  emptyAccountRights,
+  encodeRightsChanges,
+  parseRightsFromAttributes,
+  type AccountRights,
+  type RightChanges,
+  type RightsState,
+} from "./rights.ts";
 import { normalizeRemotePath } from "./remote-path.ts";
+import { parseStyleRanges } from "./style.ts";
 import type {
   ChatInfo,
   ClientInfo,
@@ -22,13 +63,22 @@ import type {
   HubEvent,
   ListResult,
   NewsItem,
+  BoardInfo,
+  BoardWriteResult,
+  EntriesResult,
+  EntryInfo,
+  InvitationCodeInfo,
+  MarkerInfo,
+  RegistrationResult,
   ServerInfo,
+  StoredPageInfo,
   TransferConnection,
   TransferInfo,
   TransferReady,
   TransferRequestOptions,
   UserAccount,
   UserInfo,
+  WireAgreement,
 } from "./types.ts";
 
 export type ConnectionPhase = "disconnected" | "connecting" | "logging_in" | "syncing" | "ready" | "auth_failed";
@@ -59,6 +109,11 @@ interface TransferWaiter {
   resolve: (ready: TransferReady) => void;
   reject: (error: Error) => void;
   promise: Promise<TransferReady>;
+  tag?: string;
+  done?: boolean;
+  doneResolve?: () => void;
+  doneReject?: (error: Error) => void;
+  donePromise?: Promise<void>;
 }
 
 interface FirstTransferReply {
@@ -66,9 +121,92 @@ interface FirstTransferReply {
   waiter?: TransferWaiter;
 }
 
+interface TaggedResult<T> {
+  value?: T;
+  attributes: ParsedAttributes;
+  tag: string;
+}
+
+interface TaggedTransfer {
+  mode: "get" | "put";
+  path: string;
+  normalizedPath: string;
+  tag: string;
+  onQueued?: (position: number) => void;
+  waiter?: TransferWaiter;
+  first?: { ready?: TransferReady; queued?: number };
+  ended?: { code: number; attributes: ParsedAttributes };
+  waiters: Array<{ resolve: (value: { code: number; attributes: ParsedAttributes }) => void; reject: (error: Error) => void }>;
+}
+
 function asWiredError(error: unknown, fallbackCode: string): WiredError {
   if (error instanceof WiredError) return error;
   return new WiredError(fallbackCode, toErrorMessage(error), { cause: error });
+}
+
+const OUTCOME_UNKNOWN_GUIDANCE: Readonly<Record<string, string>> = {
+  SAY: "Call wired_events or wired_entries for conversation c1 with after=<last known entry id> to check whether the message was stored before retrying.",
+  ME: "Call wired_events or wired_entries for conversation c1 with after=<last known entry id> to check whether the action was stored before retrying.",
+  MSG: "Call wired_events to check whether the private message was delivered before retrying.",
+  TOPIC: "Call wired_events (topic_changed) or wired_status to check the current topic before retrying.",
+  WRITE: "Call wired_entries for the same conversation (b<board> or t<topic>) with after=<last known entry id>, or wired_events, to check whether the entry was stored before retrying.",
+  EDIT: "Call wired_entries for the entry's conversation (or wired_events entry_changed) to verify the edit before retrying.",
+  DELETEENTRY: "Call wired_entries for the conversation (or wired_events entry_removed) to verify deletion before retrying.",
+  SEEN: "Call wired_entries action=markers or action=list to compare the read marker before retrying; SEEN only moves forward.",
+  PRIVCHAT: "Call wired_status or wired_events to check whether the private chat was created before retrying.",
+  INVITE: "Call wired_status or wired_events to check whether the invitation was sent before retrying.",
+  JOIN: "Call wired_status or wired_rooms action=who to check whether you joined before retrying.",
+  LEAVE: "Call wired_status to check whether you left the chat before retrying.",
+  DECLINE: "Call wired_status or wired_events to check the invitation state before retrying.",
+  KICK: "Check wired_status and wired_events to see whether the user was kicked before retrying.",
+  BAN: "Check wired_events and wired_status to see whether the user was banned before retrying.",
+  BROADCAST: "Check wired_events on another session/user to see whether the broadcast arrived before retrying.",
+  CREATEBOARD: "Call wired_boards action=list to check whether the board exists before retrying.",
+  EDITBOARD: "Call wired_boards action=list to check the board state before retrying.",
+  DELETEBOARD: "Call wired_boards action=list to verify the board is gone before retrying.",
+  CREATEUSER: "Call wired_accounts action=list_users or read_user to check whether the account exists before retrying.",
+  EDITUSER: "Call wired_accounts action=read_user to check the account before retrying.",
+  DELETEUSER: "Call wired_accounts action=list_users to verify the account is gone before retrying.",
+  CREATEGROUP: "Call wired_accounts action=list_groups or read_group to check whether the group exists before retrying.",
+  EDITGROUP: "Call wired_accounts action=read_group to check the group before retrying.",
+  DELETEGROUP: "Call wired_accounts action=list_groups to verify the group is gone before retrying.",
+  CREATECODE: "Call wired_codes action=list to check whether a new code appeared before retrying.",
+  DELETECODE: "Call wired_codes action=list to verify the code is gone before retrying.",
+  PASSWORD: "Do not resend with the old password blindly; check whether the new password works or ask the user before retrying.",
+  PAGE: "Do not send the page again blindly; call wired_pages action=list where permitted or check with the sysop before retrying.",
+  DELETEPAGE: "Call wired_pages action=list to verify the page was removed before retrying.",
+  REGISTER: "Do not register twice; try logging in with the new account or check wired_accounts read_user before retrying.",
+  FOLDER: "Call wired_list on the parent path to check whether the folder exists before retrying.",
+  DELETE: "Call wired_stat on the remote path to verify whether it is gone before retrying.",
+  MOVE: "Call wired_stat on the old and new paths to see which exists before retrying.",
+  COMMENT: "Call wired_stat on the remote path to verify the comment before retrying.",
+  TYPE: "Call wired_stat on the remote path to verify the type before retrying.",
+  POST: "Call wired_news action=list to check whether the news entry exists before retrying.",
+  CLEARNEWS: "Call wired_news action=list to see whether news was cleared before retrying.",
+  NICK: "Call wired_status to check your current nick before retrying.",
+  STATUS: "Call wired_status to check your current status before retrying.",
+  ICON: "Call wired_status to check your current icon before retrying.",
+  PUT: "Call wired_stat on the remote path to check whether the upload is present before retrying.",
+};
+
+const CONNECTION_AMBIGUITY_CODES = ["CONNECTION_ERROR", "CONNECTION_LOST", "NOT_CONNECTED", "COMMAND_TIMEOUT"];
+
+function ambiguousOutcomeError(commandName: string, error: WiredError): WiredError {
+  const guidance = OUTCOME_UNKNOWN_GUIDANCE[commandName];
+  if (!guidance) return error;
+  if (!CONNECTION_AMBIGUITY_CODES.includes(String(error.code))) return error;
+  return new WiredError(
+    "OUTCOME_UNKNOWN",
+    `${commandName} outcome unknown: the connection was lost or timed out after the command was sent; it may have been applied. ${guidance}`,
+    {
+      cause: error,
+      details: {
+        command: commandName,
+        how_to_check: guidance,
+        connection_error: { code: error.code, message: error.message },
+      },
+    },
+  );
 }
 
 function cancelledError(): WiredError {
@@ -134,8 +272,11 @@ export class WiredClient {
   readonly images = new Map<number, Buffer>();
 
   privileges?: Privileges;
+  rights?: RightsState;
+  agreement?: WireAgreement;
   serverInfo?: ServerInfo;
   selfUid?: number;
+  tlsMismatch?: { expected: string; actual: string };
 
   private socket?: TLSSocket;
   private decoder = new FrameDecoder();
@@ -156,6 +297,8 @@ export class WiredClient {
 
   private queueTail: Promise<void> = Promise.resolve();
   private pending?: PendingRequest;
+  private nextTag = 1;
+  private taggedTransfers = new Map<string, TaggedTransfer>();
 
   private desired: { nick: string; status: string; icon?: number; iconImageBase64?: string };
 
@@ -178,6 +321,30 @@ export class WiredClient {
 
   get isReady(): boolean {
     return this.state === "ready" && this.authenticated && this.socket !== undefined && !this.socket.destroyed;
+  }
+
+  get isExtended(): boolean {
+    return this.agreement !== undefined;
+  }
+
+  hasCapability(name: string): boolean {
+    return this.agreement?.capabilities[name] !== undefined;
+  }
+
+  get maxTextBytes(): number {
+    return this.agreement?.parameters.text ?? MAX_TEXT_BYTES;
+  }
+
+  get maxCommandBytes(): number {
+    return this.agreement?.parameters.command ?? 262144;
+  }
+
+  get lineLimit(): number | undefined {
+    return this.agreement ? (this.agreement.parameters.lines ?? 1) : undefined;
+  }
+
+  get canUseTaggedCommands(): boolean {
+    return this.isExtended && this.authenticated && this.socket !== undefined && !this.socket.destroyed;
   }
 
   start(): void {
@@ -386,7 +553,12 @@ export class WiredClient {
     if (gen !== this.gen) throw staleError();
     if (!this.socket || this.socket.destroyed) throw new WiredError("CONNECTION_LOST", "Connection closed during login");
 
+    this.agreement = undefined;
+    this.rights = undefined;
+    this.nextTag = 1;
     const frames: Buffer[] = [];
+    // CLIENT must precede USER. A Wired 1.1/2.0 server ignores the second field.
+    frames.push(encodeCommand("CLIENT", [clientVersionString(), EXTENSION_OFFER]));
     frames.push(encodeCommand("NICK", [this.desired.nick]));
     if (this.desired.icon !== undefined) {
       const iconArgs = [String(this.desired.icon)];
@@ -394,7 +566,6 @@ export class WiredClient {
       frames.push(encodeCommand("ICON", iconArgs));
     }
     frames.push(encodeCommand("STATUS", [this.desired.status]));
-    frames.push(encodeCommand("CLIENT", [clientVersionString()]));
     frames.push(encodeCommand("USER", [this.config.username]));
     frames.push(encodeCommand("PASS", [passwordToken(this.config.password)]));
 
@@ -436,6 +607,7 @@ export class WiredClient {
       user_id: uid,
       server: `${this.config.host}:${this.config.port}`,
     });
+    this.syncStoredPagesInBackground();
   }
 
   private attachSocket(socket: TLSSocket, gen: number): void {
@@ -532,8 +704,16 @@ export class WiredClient {
     this.chats.clear();
     this.images.clear();
     this.privileges = undefined;
+    this.rights = undefined;
+    this.agreement = undefined;
     this.serverInfo = undefined;
     this.selfUid = undefined;
+    this.nextTag = 1;
+    for (const transfer of this.taggedTransfers.values()) {
+      for (const waiter of transfer.waiters) waiter.reject(error);
+      transfer.waiter?.reject(error);
+    }
+    this.taggedTransfers.clear();
 
     this.state = authFailed ? "auth_failed" : "disconnected";
     if (options?.manual) {
@@ -616,12 +796,14 @@ export class WiredClient {
             if (!cert || !cert.raw) throw new WiredError("TLS_ERROR", "Server did not present a certificate");
             const actual = createHash("sha256").update(cert.raw).digest("hex");
             if (actual !== cfg.tls.fingerprintSha256) {
+              this.tlsMismatch = { expected: cfg.tls.fingerprintSha256, actual };
               throw new WiredError(
                 "TLS_FINGERPRINT_MISMATCH",
                 `Server certificate SHA-256 is ${actual}, expected ${cfg.tls.fingerprintSha256}`,
               );
             }
           }
+          this.tlsMismatch = undefined;
           settled = true;
           if (timer) clearTimeout(timer);
           signal?.removeEventListener("abort", onAbort);
@@ -753,6 +935,103 @@ export class WiredClient {
     return { promise, reject: settleReject };
   }
 
+  private allocateTag(): string {
+    const tag = String(this.nextTag);
+    this.nextTag = this.nextTag >= 999999999 ? 1 : this.nextTag + 1;
+    return tag;
+  }
+
+  /**
+   * Send a tagged command (must be called inside the command queue). Reply messages are handled by
+   * `onMessage` (ctx.resolve only records the value; the command finishes at its 211). Messages not
+   * consumed by onMessage continue to asynchronous event handling.
+   */
+  private async taggedNow<T>(
+    commandName: string,
+    args: string[],
+    attributes?: OutgoingAttribute[],
+    onMessage?: (msg: WireMessage, ctx: PendingContext<T>) => boolean,
+    timeoutMs = this.config.commandTimeoutMs,
+    tagOverride?: string,
+  ): Promise<TaggedResult<T>> {
+    this.requireAuthenticated();
+    if (!this.isExtended) {
+      throw new WiredError("EXTENSION_REQUIRED", "Tagged commands need a negotiated Wired 1.2 session");
+    }
+    const tag = tagOverride ?? this.allocateTag();
+    let captured: T | undefined;
+    let hasCaptured = false;
+    let deferredError: Error | undefined;
+    const handle = this.armPending<TaggedResult<T>>(
+      `@${tag} ${commandName}`,
+      timeoutMs,
+      (msg, ctx) => {
+        if (msg.id === 211) {
+          if (msg.args[0] !== tag) return false;
+          const codeText = msg.args[1] ?? "";
+          const code = /^\d+$/.test(codeText) ? Number(codeText) : -1;
+          const attributesParsed = parseAttributes(msg.args, 2);
+          logDebug(this.config.debug, `211 tag=${tag} command=${commandName} code=${codeText}`);
+          if (deferredError) {
+            ctx.reject(deferredError);
+            return true;
+          }
+          if (code !== 0) {
+            ctx.reject(WiredError.fromResult(code, attributesParsed));
+            return true;
+          }
+          ctx.resolve({
+            ...(hasCaptured ? { value: captured } : {}),
+            attributes: attributesParsed,
+            tag,
+          });
+          return true;
+        }
+        if (onMessage) {
+          const proxy: PendingContext<T> = {
+            resolve: (value: T) => {
+              captured = value;
+              hasCaptured = true;
+            },
+            reject: (error: Error) => {
+              deferredError = error;
+            },
+          };
+          const consumed = onMessage(msg, proxy);
+          if (deferredError) {
+            ctx.reject(deferredError);
+            return true;
+          }
+          return consumed;
+        }
+        return false;
+      },
+      { autoError: false },
+    );
+    logDebug(this.config.debug, `send @${tag} ${commandName} args=${args.length} attrs=${attributes?.length ?? 0}`);
+    try {
+      await this.writeRaw(encodeTaggedCommand(tag, commandName, args, attributes));
+    } catch (error) {
+      handle.reject(asWiredError(error, "CONNECTION_ERROR"));
+    }
+    try {
+      return await handle.promise;
+    } catch (error) {
+      throw ambiguousOutcomeError(commandName, asWiredError(error, "COMMAND_ERROR"));
+    }
+  }
+
+  /** Run a tagged command from normal async code; returns its value and 211 attributes. */
+  private runTagged<T>(
+    commandName: string,
+    args: string[] = [],
+    attributes?: OutgoingAttribute[],
+    onMessage?: (msg: WireMessage, ctx: PendingContext<T>) => boolean,
+    timeoutMs = this.config.commandTimeoutMs,
+  ): Promise<TaggedResult<T>> {
+    return this.enqueue(() => this.taggedNow<T>(commandName, args, attributes, onMessage, timeoutMs));
+  }
+
   private command<T>(
     commandName: string,
     args: string[],
@@ -761,18 +1040,37 @@ export class WiredClient {
   ): Promise<T> {
     return this.enqueue(async () => {
       this.requireAuthenticated();
+      if (this.isExtended) {
+        const result = await this.taggedNow<T>(commandName, args, undefined, onMessage, timeoutMs);
+        return result.value as T;
+      }
       const handle = this.armPending<T>(commandName, timeoutMs, onMessage);
       try {
         await this.writeRaw(encodeCommand(commandName, args));
       } catch (error) {
         handle.reject(asWiredError(error, "CONNECTION_ERROR"));
       }
-      return await handle.promise;
+      try {
+        return await handle.promise;
+      } catch (error) {
+        throw ambiguousOutcomeError(commandName, asWiredError(error, "COMMAND_ERROR"));
+      }
     });
   }
 
-  private async fenceNow(commandName: string, args: string[]): Promise<void> {
+  private async fenceNow(
+    commandName: string,
+    args: string[],
+    attributes?: OutgoingAttribute[],
+  ): Promise<void> {
     this.requireAuthenticated();
+    if (this.isExtended) {
+      await this.taggedNow<unknown>(commandName, args, attributes, undefined);
+      return;
+    }
+    if (attributes && attributes.length > 0) {
+      throw new WiredError("CAPABILITY_UNAVAILABLE", "Command attributes need a negotiated Wired 1.2 session");
+    }
     let deferredError: WiredError | undefined;
     const handle = this.armPending<void>(
       commandName,
@@ -797,15 +1095,22 @@ export class WiredClient {
     } catch (error) {
       handle.reject(asWiredError(error, "CONNECTION_ERROR"));
     }
-    await handle.promise;
+    try {
+      await handle.promise;
+    } catch (error) {
+      throw ambiguousOutcomeError(commandName, asWiredError(error, "COMMAND_ERROR"));
+    }
   }
 
-  /** Execute a command that has no success reply; PING acts as an ordering fence. */
-  fence(commandName: string, args: string[] = []): Promise<void> {
-    return this.enqueue(() => this.fenceNow(commandName, args));
+  /** Execute a command that has no success reply; PING acts as an ordering fence (1.1) or a tag is used (1.2). */
+  fence(commandName: string, args: string[] = [], attributes?: OutgoingAttribute[]): Promise<void> {
+    return this.enqueue(() => this.fenceNow(commandName, args, attributes));
   }
 
   private dispatch(msg: WireMessage): void {
+    if (msg.id === 400 || msg.id === 401 || msg.id === 405) {
+      logDebug(this.config.debug, `recv transfer msg ${msg.raw.slice(0, 240)} pending=${this.pending?.command ?? "none"}`);
+    }
     if (this.pending) {
       if (this.pending.accept(msg)) return;
     }
@@ -814,6 +1119,19 @@ export class WiredClient {
   }
 
   private routeTransferReply(msg: WireMessage): boolean {
+    if (msg.id === 400 || msg.id === 401 || msg.id === 405) {
+      const attrStart = msg.id === 400 || msg.id === 405 ? 3 : 2;
+      const attributes = parseAttributes(msg.args, attrStart);
+      const tag = attributes.values.tag;
+      if (tag !== undefined) {
+        const state = this.taggedTransfers.get(tag);
+        if (state) {
+          this.applyTaggedTransferReply(msg, state, attributes);
+          return true;
+        }
+        return true;
+      }
+    }
     if (msg.id === 400 || msg.id === 401) {
       const path = msg.args[0] ?? "";
       if (!path) return false;
@@ -839,6 +1157,51 @@ export class WiredClient {
     return false;
   }
 
+  private applyTaggedTransferReply(
+    msg: WireMessage,
+    state: TaggedTransfer,
+    attributes: ParsedAttributes,
+  ): void {
+    if (msg.id === 401) {
+      const position = numField(msg.args[1]);
+      state.first = { ...(state.first ?? {}), queued: position };
+      if (!state.waiter) {
+        state.waiter = this.createTransferWaiter(state.path, state.mode, state.onQueued, false, state.tag);
+      }
+      state.waiter.queuePosition = position;
+      if (!state.waiter.cancelled) state.waiter.onQueued?.(position);
+      return;
+    }
+    if (msg.id === 400) {
+      const ready = { ...parseTransferReady(msg.args), tag: state.tag };
+      state.first = { ...(state.first ?? {}), ready };
+      if (state.waiter) {
+        const waiter = state.waiter;
+        state.waiter = undefined;
+        waiter.resolve(ready);
+      }
+      return;
+    }
+    if (msg.id === 405) {
+      const rawCode = msg.args[2] ?? "";
+      const code = /^\d+$/.test(rawCode) ? Number(rawCode) : 500;
+      const ended = { code, attributes };
+      state.ended = ended;
+      if (state.waiter) {
+        const waiter = state.waiter;
+        state.waiter = undefined;
+        if (code !== 0) waiter.reject(WiredError.fromResult(code, attributes));
+        else waiter.reject(new WiredError("TRANSFER_FAILED", "Transfer ended before it started"));
+      }
+      const waiters = state.waiters;
+      state.waiters = [];
+      for (const waiter of waiters) {
+        if (code === 0) waiter.resolve(ended);
+        else waiter.reject(WiredError.fromResult(code, attributes));
+      }
+    }
+  }
+
   private handleAsyncMessage(msg: WireMessage): void {
     const args = msg.args;
     switch (msg.id) {
@@ -847,20 +1210,46 @@ export class WiredClient {
         this.appendEvent("server_info", { server: this.serverInfo }, 200);
         return;
       }
+      case 210: {
+        let agreement: WireAgreement;
+        try {
+          agreement = parseAgreement(args);
+        } catch (error) {
+          const wired = asWiredError(error, "PROTOCOL_ERROR");
+          this.lastSocketError = wired;
+          if (this.socket && !this.socket.destroyed) this.socket.destroy();
+          return;
+        }
+        const first = this.agreement === undefined;
+        this.agreement = agreement;
+        this.appendEvent(first ? "extensions" : "extensions_changed", {
+          capabilities: agreement.capabilities,
+          parameters: agreement.parameters,
+        }, 210);
+        return;
+      }
       case 300:
-        this.appendEvent(
-          "chat",
-          { chat: numField(args[0]), user: numField(args[1]), message: args[2] ?? "" },
-          300,
-        );
+      case 301: {
+        const chat = numField(args[0]);
+        const user = numField(args[1]);
+        const message = args[2] ?? "";
+        const attributes = parseAttributes(args, 3);
+        const style = attributes.values.style;
+        const styleRanges = style ? parseStyleRanges(message, style) : [];
+        const id = attrId64(attributes, "id");
+        const time = attributes.values.time;
+        const payload: Record<string, unknown> = {
+          chat,
+          user,
+          message,
+          ...(id !== undefined ? { id } : {}),
+          ...(time !== undefined ? { time } : {}),
+          ...(style !== undefined && style !== "" ? { style } : {}),
+          ...(styleRanges.length > 0 ? { style_ranges: styleRanges } : {}),
+        };
+        this.appendEvent(msg.id === 300 ? "chat" : "action", payload, msg.id);
         return;
-      case 301:
-        this.appendEvent(
-          "action",
-          { chat: numField(args[0]), user: numField(args[1]), message: args[2] ?? "" },
-          301,
-        );
-        return;
+      }
       case 302:
         this.applyPresence(args, true);
         return;
@@ -870,13 +1259,24 @@ export class WiredClient {
       case 304:
         this.applyStatusChange(args);
         return;
-      case 305:
-        this.appendEvent(
-          "private_message",
-          { user: numField(args[0]), message: args[1] ?? "" },
-          305,
-        );
+      case 305: {
+        const message = args[1] ?? "";
+        const attributes = parseAttributes(args, 2);
+        const style = attributes.values.style;
+        const styleRanges = style ? parseStyleRanges(message, style) : [];
+        const pageId = attrId64(attributes, "id");
+        const payload: Record<string, unknown> = {
+          user: numField(args[0]),
+          message,
+          ...(attributes.values.time !== undefined ? { time: attributes.values.time } : {}),
+          ...(style !== undefined && style !== "" ? { style } : {}),
+          ...(styleRanges.length > 0 ? { style_ranges: styleRanges } : {}),
+          ...(attrBoolean(attributes, "page") === true ? { page: true } : {}),
+          ...(pageId !== undefined ? { id: pageId } : {}),
+        };
+        this.appendEvent("private_message", payload, 305);
         return;
+      }
       case 306:
       case 307: {
         const victim = numField(args[0]);
@@ -949,21 +1349,109 @@ export class WiredClient {
       case 341: {
         const chat = numField(args[0]);
         const chatInfo = this.ensureChat(chat);
-        chatInfo.topic = args[5] ?? "";
+        const attributes = parseAttributes(args, 6);
+        const topicText = args[5] ?? "";
+        const style = attributes.values.style;
+        const styleRanges = style ? parseStyleRanges(topicText, style) : [];
+        const id = attrId64(attributes, "id");
+        const member = attrBoolean(attributes, "member");
+        chatInfo.topic = topicText;
         chatInfo.topicNick = args[1] ?? "";
         chatInfo.topicLogin = args[2] ?? "";
         chatInfo.topicIp = args[3] ?? "";
         chatInfo.topicTime = args[4] ?? "";
+        chatInfo.topicId = id;
+        chatInfo.topicStyle = style;
+        chatInfo.topicMember = member;
+        chatInfo.topicStyles = styleRanges;
         this.appendEvent(
           "topic_changed",
-          { chat, nick: chatInfo.topicNick, login: chatInfo.topicLogin, ip: chatInfo.topicIp, time: chatInfo.topicTime, topic: chatInfo.topic },
+          {
+            chat,
+            nick: chatInfo.topicNick,
+            login: chatInfo.topicLogin,
+            ip: chatInfo.topicIp,
+            time: chatInfo.topicTime,
+            topic: chatInfo.topic,
+            ...(id !== undefined ? { id } : {}),
+            ...(style !== undefined && style !== "" ? { style } : {}),
+            ...(styleRanges.length > 0 ? { style_ranges: styleRanges } : {}),
+            ...(member !== undefined ? { member } : {}),
+          },
           341,
         );
         return;
       }
+      case 350: {
+        const entry = parseEntryMessage(args);
+        if (entry) this.appendEvent("entry", { entry }, 350);
+        return;
+      }
+      case 352: {
+        const entry = parseEntryMessage(args);
+        if (entry) this.appendEvent("entry_added", { entry }, 352);
+        return;
+      }
+      case 353: {
+        const entry = parseEntryMessage(args);
+        if (entry) this.appendEvent("entry_changed", { entry }, 353);
+        return;
+      }
+      case 354: {
+        try {
+          const removed = parseEntryRemoved(args);
+          this.appendEvent("entry_removed", removed, 354);
+        } catch (error) {
+          logDebug(this.config.debug, "Malformed 354 entry removed", error);
+        }
+        return;
+      }
+      case 356: {
+        try {
+          const marker = parseMarker(args);
+          this.appendEvent("read_marker", { ...marker }, 356);
+        } catch (error) {
+          logDebug(this.config.debug, "Malformed 356 read marker", error);
+        }
+        return;
+      }
+      case 357: {
+        const conversation = args[0] ?? "";
+        if (isConversationRef(conversation)) {
+          this.appendEvent("entries_outdated", { conversation }, 357);
+        }
+        return;
+      }
+      case 360: {
+        const board = parseBoardMessage(args);
+        if (board) this.appendEvent("board", { board }, 360);
+        return;
+      }
+      case 361: {
+        const board = parseBoardMessage(args);
+        if (board) this.appendEvent("board_changed", { board }, 361);
+        return;
+      }
+      case 362: {
+        const board = args[0] ?? "";
+        if (/^[1-9]\d{0,18}$/.test(board)) this.appendEvent("board_removed", { board }, 362);
+        return;
+      }
+      case 380: {
+        const page = parseStoredPage(args);
+        if (page) this.appendEvent("stored_page", { page }, 380);
+        return;
+      }
       case 602: {
+        const previousEffective = this.rights?.effective ?? [];
         this.privileges = parsePrivileges(args, 0);
-        this.appendEvent("privileges_changed", { privileges: this.privileges }, 602);
+        const attributes = parseAttributes(args, 23);
+        const effective = parseRightsFromAttributes(attributes).effective;
+        this.rights = { effective, settings: this.rights?.settings ?? {} };
+        this.appendEvent("privileges_changed", { privileges: this.privileges, effective_rights: effective }, 602);
+        if (!previousEffective.includes("answer-pages") && effective.includes("answer-pages")) {
+          this.syncStoredPagesInBackground();
+        }
         return;
       }
       default:
@@ -1048,6 +1536,8 @@ export class WiredClient {
       ...(user.icon !== undefined ? { icon: user.icon } : {}),
       ...(user.status !== undefined ? { status: user.status } : {}),
       ...(user.hasImage !== undefined ? { has_image: user.hasImage } : {}),
+      ...(user.member !== undefined ? { member: user.member } : {}),
+      ...(user.extended !== undefined ? { extended: user.extended } : {}),
     };
   }
 
@@ -1055,6 +1545,7 @@ export class WiredClient {
     if (args.length < offset + 2) return undefined;
     const chat = numField(args[offset]);
     const uid = numField(args[offset + 1]);
+    const attributes = parseAttributes(args, offset + 11);
     const info: UserInfo = {
       id: uid,
       idle: boolField(args[offset + 2]),
@@ -1066,6 +1557,10 @@ export class WiredClient {
       host: args[offset + 8] ?? "",
       status: args[offset + 9] ?? "",
     };
+    const member = attrBoolean(attributes, "member");
+    if (member !== undefined) info.member = member;
+    const extended = attrBoolean(attributes, "extended");
+    if (extended !== undefined) info.extended = extended;
     const imageBase64 = args[offset + 10];
     if (imageBase64 !== undefined) {
       if (imageBase64) {
@@ -1149,6 +1644,26 @@ export class WiredClient {
     return this.enqueue(async () => {
       this.requireAuthenticated();
       const collected: UserInfo[] = [];
+      if (this.isExtended) {
+        try {
+          await this.taggedNow<UserInfo[]>("WHO", [String(cid)], undefined, (msg) => {
+            if (msg.id === 310) {
+              const parsed = this.parsePresence(msg.args, 0);
+              if (parsed && parsed.chat === cid) {
+                collected.push(this.users.get(parsed.user.id) ?? parsed.user);
+              }
+              return true;
+            }
+            return msg.id === 311;
+          });
+        } catch (error) {
+          if (error instanceof WiredError && Number(error.serverCode ?? error.code) === 540) return null;
+          throw error;
+        }
+        const chat = this.ensureChat(cid);
+        chat.members = new Set(collected.map((user) => user.id));
+        return collected.map((user) => this.users.get(user.id) ?? user);
+      }
       let doneReceived = false;
       let pingReceived = false;
       const handle = this.armPending<UserInfo[] | null>("WHO", this.config.commandTimeoutMs, (msg, ctx) => {
@@ -1226,7 +1741,10 @@ export class WiredClient {
       (msg, ctx) => {
         if (msg.id === 602) {
           const parsed = parsePrivileges(msg.args, 0);
+          const attributes = parseAttributes(msg.args, 23);
+          const effective = parseRightsFromAttributes(attributes).effective;
           this.privileges = parsed;
+          this.rights = { effective, settings: this.rights?.settings ?? {} };
           ctx.resolve(parsed);
           return true;
         }
@@ -1428,11 +1946,14 @@ export class WiredClient {
     return this.command<UserAccount>("READUSER", [name], (msg, ctx) => {
       if (msg.id === 600) {
         const args = msg.args;
+        const attributes = parseAttributes(args, 26);
         ctx.resolve({
           name: args[0] ?? name,
           password: args[1] ?? "",
           group: args[2] ?? "",
           privileges: parsePrivileges(args, 3),
+          rights: parseRightsFromAttributes(attributes),
+          ...(attributes.values.inviter !== undefined ? { inviter: attributes.values.inviter } : {}),
         });
         return true;
       }
@@ -1444,7 +1965,12 @@ export class WiredClient {
     return this.command<GroupAccount>("READGROUP", [name], (msg, ctx) => {
       if (msg.id === 601) {
         const args = msg.args;
-        ctx.resolve({ name: args[0] ?? name, privileges: parsePrivileges(args, 1) });
+        const attributes = parseAttributes(args, 24);
+        ctx.resolve({
+          name: args[0] ?? name,
+          privileges: parsePrivileges(args, 1),
+          rights: parseRightsFromAttributes(attributes),
+        });
         return true;
       }
       return false;
@@ -1462,6 +1988,466 @@ export class WiredClient {
       }
       return false;
     });
+  }
+
+  private requireCapability(name: string): void {
+    if (!this.isExtended) {
+      throw new WiredError("CAPABILITY_UNAVAILABLE", `Server does not support Wired 1.2 capability ${name}`);
+    }
+    if (!this.hasCapability(name)) {
+      throw new WiredError("CAPABILITY_UNAVAILABLE", `Server did not grant Wired 1.2 capability ${name}`);
+    }
+  }
+
+  private assertNoCapabilityAttributes(attributes?: OutgoingAttribute[]): void {
+    if (attributes && attributes.length > 0 && !this.isExtended) {
+      throw new WiredError("CAPABILITY_UNAVAILABLE", "Command attributes need a negotiated Wired 1.2 session");
+    }
+  }
+
+  async sendChat(
+    chatId: number,
+    message: string,
+    kind: "say" | "me" = "say",
+    attributes: OutgoingAttribute[] = [],
+  ): Promise<{ accepted: boolean; id?: string }> {
+    this.assertNoCapabilityAttributes(attributes);
+    if (!this.isExtended) {
+      await this.fence(kind === "me" ? "ME" : "SAY", [String(chatId), message]);
+      return { accepted: true };
+    }
+    const result = await this.runTagged<unknown>(
+      kind === "me" ? "ME" : "SAY",
+      [String(chatId), message],
+      attributes.length > 0 ? attributes : undefined,
+    );
+    const id = attrId64(result.attributes, "id");
+    return { accepted: true, ...(id !== undefined ? { id } : {}) };
+  }
+
+  async sendPrivate(
+    userId: number,
+    message: string,
+    attributes: OutgoingAttribute[] = [],
+  ): Promise<{ accepted: boolean }> {
+    this.assertNoCapabilityAttributes(attributes);
+    if (!this.isExtended) {
+      await this.fence("MSG", [String(userId), message]);
+      return { accepted: true };
+    }
+    await this.runTagged<unknown>("MSG", [String(userId), message], attributes.length > 0 ? attributes : undefined);
+    return { accepted: true };
+  }
+
+  async setTopic(
+    chatId: number,
+    topic: string,
+    attributes: OutgoingAttribute[] = [],
+  ): Promise<{ accepted: boolean; id?: string }> {
+    this.assertNoCapabilityAttributes(attributes);
+    if (!this.isExtended) {
+      await this.fence("TOPIC", [String(chatId), topic]);
+      return { accepted: true };
+    }
+    const result = await this.runTagged<unknown>(
+      "TOPIC",
+      [String(chatId), topic],
+      attributes.length > 0 ? attributes : undefined,
+    );
+    const id = attrId64(result.attributes, "id");
+    return { accepted: true, ...(id !== undefined ? { id } : {}) };
+  }
+
+  async entries(
+    conversationInput: string,
+    options?: { after?: string; before?: string; limit?: number; sort?: "last" },
+  ): Promise<EntriesResult> {
+    this.requireCapability("entries");
+    const conversation = normalizeConversationRef(conversationInput);
+    const attributes: OutgoingAttribute[] = [];
+    if (options?.after !== undefined) {
+      if (!/^(0|[1-9]\d{0,18})$/.test(options.after)) throw new WiredError("INVALID_ARGUMENT", "after must be 0 or an entry id");
+      attributes.push(["after", options.after]);
+    }
+    if (options?.before !== undefined) {
+      if (!/^[1-9]\d{0,18}$/.test(options.before)) throw new WiredError("INVALID_ARGUMENT", "before must be an entry id");
+      attributes.push(["before", options.before]);
+    }
+    if (options?.limit !== undefined) {
+      if (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 200) {
+        throw new WiredError("INVALID_ARGUMENT", "limit must be between 1 and 200");
+      }
+      attributes.push(["limit", String(options.limit)]);
+    }
+    if (options?.sort !== undefined) {
+      if (options.sort !== "last") throw new WiredError("INVALID_ARGUMENT", "sort must be last");
+      attributes.push(["sort", "last"]);
+    }
+    const collected: EntryInfo[] = [];
+    const result = await this.runTagged<EntryInfo[]>(
+      "ENTRIES",
+      [conversation],
+      attributes.length > 0 ? attributes : undefined,
+      (msg, ctx) => {
+        if (msg.id === 350) {
+          const entry = parseEntryMessage(msg.args);
+          if (entry) collected.push(entry);
+          return true;
+        }
+        return false;
+      },
+      Math.max(this.config.commandTimeoutMs, 120000),
+    );
+    return {
+      conversation,
+      entries: collected,
+      more: attrBoolean(result.attributes, "more") === true,
+    };
+  }
+
+  async markers(): Promise<MarkerInfo[]> {
+    this.requireCapability("entries");
+    const markers: MarkerInfo[] = [];
+    await this.runTagged<MarkerInfo[]>("MARKERS", [], undefined, (msg) => {
+      if (msg.id === 356) {
+        try {
+          markers.push(parseMarker(msg.args));
+        } catch (error) {
+          logDebug(this.config.debug, "Ignoring malformed 356", error);
+        }
+        return true;
+      }
+      return false;
+    });
+    return markers;
+  }
+
+  async seen(conversationInput: string, idInput: string | number): Promise<void> {
+    this.requireCapability("entries");
+    const conversation = normalizeConversationRef(conversationInput);
+    const id = idInput === 0 || idInput === "0" ? "0" : normalizeId64Input(idInput, "id");
+    await this.runTagged<unknown>("SEEN", [conversation, id]);
+  }
+
+  async editEntry(
+    idInput: string | number,
+    text: string,
+    attributes: OutgoingAttribute[] = [],
+  ): Promise<EntryInfo | undefined> {
+    this.requireCapability("change");
+    const id = normalizeId64Input(idInput, "id");
+    let changed: EntryInfo | undefined;
+    await this.runTagged<unknown>(
+      "EDIT",
+      [id, text],
+      attributes.length > 0 ? attributes : undefined,
+      (msg) => {
+        if (msg.id === 353) {
+          const entry = parseEntryMessage(msg.args);
+          if (entry) changed = entry;
+          // Leave event delivery to the asynchronous event stream as well.
+          return false;
+        }
+        return false;
+      },
+    );
+    return changed;
+  }
+
+  async deleteEntry(idInput: string | number, tree = false): Promise<void> {
+    this.requireCapability("change");
+    const id = normalizeId64Input(idInput, "id");
+    await this.runTagged<unknown>(
+      "DELETEENTRY",
+      [id],
+      tree ? [["tree", "1"]] : undefined,
+    );
+  }
+
+  async boards(): Promise<BoardInfo[]> {
+    this.requireCapability("boards");
+    const result: BoardInfo[] = [];
+    await this.runTagged<BoardInfo[]>("BOARDS", [], undefined, (msg) => {
+      if (msg.id === 360) {
+        const board = parseBoardMessage(msg.args);
+        if (board) result.push(board);
+        return true;
+      }
+      return false;
+    });
+    return result;
+  }
+
+  async createBoard(
+    name: string,
+    attributes: OutgoingAttribute[] = [],
+  ): Promise<{ id?: string; board?: BoardInfo }> {
+    this.requireCapability("boards");
+    let board: BoardInfo | undefined;
+    const result = await this.runTagged<unknown>("CREATEBOARD", [name], attributes, (msg) => {
+      if (msg.id === 361) {
+        const parsed = parseBoardMessage(msg.args);
+        if (parsed) board = parsed;
+        return false;
+      }
+      return false;
+    });
+    const id = attrId64(result.attributes, "id");
+    return { ...(id !== undefined ? { id } : {}), ...(board !== undefined ? { board } : {}) };
+  }
+
+  async editBoard(
+    idInput: string | number,
+    attributes: OutgoingAttribute[] = [],
+  ): Promise<{ board?: BoardInfo }> {
+    this.requireCapability("boards");
+    const id = normalizeId64Input(idInput, "board_id");
+    let board: BoardInfo | undefined;
+    await this.runTagged<unknown>("EDITBOARD", [id], attributes, (msg) => {
+      if (msg.id === 361) {
+        const parsed = parseBoardMessage(msg.args);
+        if (parsed) board = parsed;
+        return false;
+      }
+      return false;
+    });
+    return board !== undefined ? { board } : {};
+  }
+
+  async deleteBoard(idInput: string | number): Promise<void> {
+    this.requireCapability("boards");
+    const id = normalizeId64Input(idInput, "board_id");
+    await this.runTagged<unknown>("DELETEBOARD", [id]);
+  }
+
+  async writeBoard(
+    conversationInput: string,
+    text: string,
+    attributes: OutgoingAttribute[] = [],
+  ): Promise<BoardWriteResult> {
+    this.requireCapability("boards");
+    const conversation = normalizeConversationRef(conversationInput);
+    if (!conversation.startsWith("b") && !conversation.startsWith("t")) {
+      throw new WiredError("INVALID_ARGUMENT", "WRITE needs a board (b<id>) or topic (t<id>) conversation");
+    }
+    let captured: EntryInfo | undefined;
+    const result = await this.runTagged<unknown>("WRITE", [conversation, text], attributes, (msg) => {
+      if (msg.id === 352) {
+        const entry = parseEntryMessage(msg.args);
+        if (entry) captured = entry;
+        return false;
+      }
+      return false;
+    });
+    const id = attrId64(result.attributes, "id") ?? captured?.id;
+    return {
+      accepted: true,
+      conversation,
+      ...(captured !== undefined ? { entry: captured } : {}),
+      ...(id !== undefined ? { id } : {}),
+    };
+  }
+
+  async listCodes(): Promise<InvitationCodeInfo[]> {
+    this.requireCapability("account");
+    const codes: InvitationCodeInfo[] = [];
+    await this.runTagged<InvitationCodeInfo[]>("CODES", [], undefined, (msg) => {
+      if (msg.id === 630) {
+        const code = parseInvitationCode(msg.args);
+        if (code) codes.push(code);
+        return true;
+      }
+      return false;
+    });
+    return codes;
+  }
+
+  async createCode(options?: { expires?: string; note?: string }): Promise<InvitationCodeInfo> {
+    this.requireCapability("account");
+    const attributes: OutgoingAttribute[] = [];
+    if (options?.expires !== undefined) attributes.push(["expires", options.expires]);
+    if (options?.note !== undefined) attributes.push(["note", options.note]);
+    let created: InvitationCodeInfo | undefined;
+    await this.runTagged<unknown>("CREATECODE", [], attributes.length > 0 ? attributes : undefined, (msg) => {
+      if (msg.id === 630) {
+        const code = parseInvitationCode(msg.args);
+        if (code) created = code;
+        return true;
+      }
+      return false;
+    });
+    if (!created) throw new WiredError("PROTOCOL_ERROR", "Server did not return an invitation code");
+    return created;
+  }
+
+  async deleteCode(idInput: string | number): Promise<void> {
+    this.requireCapability("account");
+    const id = normalizeId64Input(idInput, "code_id");
+    await this.runTagged<unknown>("DELETECODE", [id]);
+  }
+
+  async changePassword(oldPassword: string, newPassword: string): Promise<void> {
+    this.requireCapability("account");
+    await this.runTagged<unknown>("PASSWORD", [passwordToken(oldPassword), passwordToken(newPassword)]);
+  }
+
+  async sendPage(message: string): Promise<{ accepted: boolean; stored: boolean; active: boolean }> {
+    this.requireCapability("page");
+    const result = await this.runTagged<unknown>("PAGE", [message]);
+    return {
+      accepted: true,
+      stored: attrBoolean(result.attributes, "stored") ?? false,
+      active: attrBoolean(result.attributes, "active") ?? false,
+    };
+  }
+
+  /** Wired 1.2 section 10.5: clients with answer-pages fetch stored pages after login and when 602 grants the right. */
+  private syncStoredPagesInBackground(): void {
+    if (
+      this.state !== "ready" ||
+      !this.isExtended ||
+      !this.hasCapability("page") ||
+      !this.rights?.effective.includes("answer-pages")
+    ) {
+      return;
+    }
+    void this.listPages().catch((error) => {
+      logDebug(this.config.debug, "Background PAGES refresh failed", error);
+    });
+  }
+
+  async listPages(): Promise<StoredPageInfo[]> {
+    this.requireCapability("page");
+    const pages: StoredPageInfo[] = [];
+    await this.runTagged<StoredPageInfo[]>("PAGES", [], undefined, (msg) => {
+      if (msg.id === 380) {
+        const page = parseStoredPage(msg.args);
+        if (page) pages.push(page);
+        return true;
+      }
+      return false;
+    });
+    return pages;
+  }
+
+  async deletePage(idInput: string | number): Promise<void> {
+    this.requireCapability("page");
+    const id = normalizeId64Input(idInput, "page_id");
+    try {
+      await this.runTagged<unknown>("DELETEPAGE", [id]);
+    } catch (error) {
+      // Wired 1.2 section 10.5: a 540 on DELETEPAGE means the page is already gone.
+      if (error instanceof WiredError && (error.serverCode === 540 || error.code === 540)) return;
+      throw error;
+    }
+  }
+
+  /**
+   * Register an account on a fresh connection before logging in. Does not disturb the main session.
+   */
+  async registerAccount(login: string, password: string, code?: string): Promise<RegistrationResult> {
+    const socket = await this.openTls(this.config.port, this.config.connectTimeoutMs);
+    const decoder = new FrameDecoder();
+    const frames: WireMessage[] = [];
+    let wake: (() => void) | undefined;
+    let failure: Error | undefined;
+    socket.on("data", (chunk: Buffer) => {
+      try {
+        for (const frame of decoder.push(chunk)) {
+          const message = parseWireMessage(frame);
+          if (message) frames.push(message);
+        }
+      } catch (error) {
+        failure = asWiredError(error, "PROTOCOL_ERROR");
+      }
+      const current = wake;
+      wake = undefined;
+      current?.();
+    });
+    socket.on("error", (error: Error) => {
+      failure = asWiredError(error, "CONNECTION_ERROR");
+      const current = wake;
+      wake = undefined;
+      current?.();
+    });
+    socket.on("close", () => {
+      failure ??= new WiredError("CONNECTION_LOST", "Server closed the registration connection");
+      const current = wake;
+      wake = undefined;
+      current?.();
+    });
+    const receive = async (timeoutMs: number): Promise<WireMessage> => {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        const next = frames.shift();
+        if (next) return next;
+        if (failure) throw failure;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new WiredError("COMMAND_TIMEOUT", "Registration command timed out");
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            if (wake === onWake) wake = undefined;
+            resolve();
+          }, remaining);
+          const onWake = (): void => {
+            clearTimeout(timer);
+            resolve();
+          };
+          wake = onWake;
+        });
+      }
+    };
+    try {
+      await this.writeSocket(socket, encodeCommand("HELLO"));
+      for (;;) {
+        const message = await receive(this.config.loginTimeoutMs);
+        if (message.id === 200) break;
+        if (message.id >= 500 && message.id < 600) throw WiredError.fromServer(message.id, message.args);
+      }
+      await this.writeSocket(
+        socket,
+        Buffer.concat([
+          encodeCommand("CLIENT", [clientVersionString(), EXTENSION_OFFER]),
+          encodeCommand("PING"),
+        ]),
+      );
+      let agreement: WireAgreement | undefined;
+      for (;;) {
+        const message = await receive(this.config.loginTimeoutMs);
+        if (message.id === 210) {
+          agreement = parseAgreement(message.args);
+        } else if (message.id === 202) {
+          break;
+        } else if (message.id >= 500 && message.id < 600) {
+          throw WiredError.fromServer(message.id, message.args);
+        }
+      }
+      if (!agreement || agreement.capabilities.account === undefined) {
+        throw new WiredError("CAPABILITY_UNAVAILABLE", "Server did not grant Wired 1.2 account capability");
+      }
+      const attributes: OutgoingAttribute[] | undefined =
+        code !== undefined && code !== "" ? [["code", code]] : undefined;
+      await this.writeSocket(
+        socket,
+        encodeTaggedCommand("1", "REGISTER", [login, passwordToken(password)], attributes),
+      );
+      for (;;) {
+        const message = await receive(this.config.commandTimeoutMs);
+        if (message.id === 211 && message.args[0] === "1") {
+          const codeValue = Number(message.args[1]);
+          const resultAttributes = parseAttributes(message.args, 2);
+          if (codeValue !== 0) throw WiredError.fromResult(codeValue, resultAttributes);
+          return { registered: true, login };
+        }
+        if (message.id === 510 || message.id === 514 || message.id === 543 || message.id === 544) {
+          throw WiredError.fromServer(message.id, message.args);
+        }
+      }
+    } finally {
+      socket.removeAllListeners();
+      socket.on("error", () => {});
+      socket.destroy();
+    }
   }
 
   async events(options: EventsOptions): Promise<EventsResult> {
@@ -1533,6 +2519,27 @@ export class WiredClient {
     }
   }
 
+  /** Replace a mismatched pinned certificate after explicit user confirmation. */
+  async trustCertificate(fingerprint: string): Promise<{ persisted_to: string }> {
+    const mismatch = this.tlsMismatch;
+    if (!mismatch) {
+      throw new WiredError("NO_CERTIFICATE_MISMATCH", "There is no pending TLS certificate mismatch to accept");
+    }
+    if (fingerprint.toLowerCase() !== mismatch.actual) {
+      throw new WiredError(
+        "FINGERPRINT_MISMATCH",
+        `Provided fingerprint does not match the server certificate (${mismatch.actual})`,
+      );
+    }
+    const persistedTo = persistTlsFingerprint(this.config, mismatch.actual);
+    this.config.tls.fingerprintSha256 = mismatch.actual;
+    this.tlsMismatch = undefined;
+    this.lastError = undefined;
+    this.lastErrorInfo = undefined;
+    await this.reconnect();
+    return { persisted_to: persistedTo };
+  }
+
   statusSnapshot(): Record<string, unknown> {
     const self = this.selfUid !== undefined ? this.users.get(this.selfUid) : undefined;
     const selfSummary = {
@@ -1548,6 +2555,10 @@ export class WiredClient {
     const chats = [...this.chats.values()].map((chat) => ({
       id: chat.id,
       topic: chat.topic ?? null,
+      topic_id: chat.topicId ?? null,
+      topic_style: chat.topicStyle && chat.topicStyle !== "" ? chat.topicStyle : null,
+      topic_style_ranges: chat.topicStyles && chat.topicStyles.length > 0 ? chat.topicStyles : undefined,
+      topic_member: chat.topicMember ?? null,
       topic_by: chat.topicNick
         ? {
             nick: chat.topicNick,
@@ -1567,6 +2578,7 @@ export class WiredClient {
         auto_reconnect: this.wantConnected,
         reconnect_attempt: this.reconnectAttempt,
         last_error: this.lastErrorInfo ?? null,
+        tls_mismatch: this.tlsMismatch ?? null,
         heartbeat_ms: this.config.heartbeatMs,
         keep_active_ms: this.config.keepActiveMs,
         local_root: this.config.localRoot,
@@ -1574,6 +2586,19 @@ export class WiredClient {
       server: this.serverInfo ?? null,
       self: selfSummary,
       privileges: this.privileges ?? null,
+      protocol: {
+        version: this.agreement?.parameters.protocol ?? "1.1",
+        extended: this.isExtended,
+        ...(this.agreement
+          ? {
+              framework: this.agreement.framework,
+              draft: this.agreement.draft,
+              capabilities: this.agreement.capabilities,
+              parameters: this.agreement.parameters,
+            }
+          : {}),
+      },
+      rights: this.rights ?? null,
       chats,
       users: [...this.users.values()].map((user) => this.presenceSummary(user)),
       events: {
@@ -1600,6 +2625,9 @@ export class WiredClient {
         ? [path, String(Math.trunc(options.offset ?? 0))]
         : [path, String(options.size ?? 0), options.checksum ?? ""];
     const signal = options.signal;
+    if (this.isExtended && this.hasCapability("transfers")) {
+      return await this.requestTaggedTransfer(mode, args, path, options);
+    }
 
     const first = await this.enqueue(async (): Promise<{ ready?: TransferReady; waiter?: TransferWaiter; cancelled?: boolean }> => {
       this.requireAuthenticated();
@@ -1649,7 +2677,13 @@ export class WiredClient {
     return await this.awaitTransferWaiter(first.waiter, signal);
   }
 
-  private createTransferWaiter(path: string, mode: "get" | "put", onQueued?: (position: number) => void): TransferWaiter {
+  private createTransferWaiter(
+    path: string,
+    mode: "get" | "put",
+    onQueued?: (position: number) => void,
+    register = true,
+    tag?: string,
+  ): TransferWaiter {
     let resolveFn!: (ready: TransferReady) => void;
     let rejectFn!: (error: Error) => void;
     const promise = new Promise<TransferReady>((resolve, reject) => {
@@ -1667,9 +2701,137 @@ export class WiredClient {
       resolve: resolveFn,
       reject: rejectFn,
       promise,
+      ...(tag !== undefined ? { tag } : {}),
     };
-    this.transferWaiters.push(waiter);
+    if (register) this.transferWaiters.push(waiter);
     return waiter;
+  }
+
+  private async requestTaggedTransfer(
+    mode: "get" | "put",
+    args: string[],
+    path: string,
+    options: TransferRequestOptions,
+  ): Promise<TransferReady> {
+    const signal = options.signal;
+    let usedTag: string | undefined;
+    const first = await this.enqueue(async (): Promise<{ ready?: TransferReady; waiter?: TransferWaiter; cancelled?: boolean }> => {
+      this.requireAuthenticated();
+      const tag = this.allocateTag();
+      usedTag = tag;
+      const state: TaggedTransfer = {
+        mode,
+        path,
+        normalizedPath: path,
+        tag,
+        onQueued: options.onQueued,
+        waiters: [],
+      };
+      const waiter = this.createTransferWaiter(path, mode, options.onQueued, false, tag);
+      state.waiter = waiter;
+      this.taggedTransfers.set(tag, state);
+      let aborted = signal?.aborted ?? false;
+      const onAbort = (): void => {
+        aborted = true;
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        await this.taggedNow<unknown>(
+          mode === "get" ? "GET" : "PUT",
+          args,
+          undefined,
+          (msg) => {
+            if (msg.id === 400 || msg.id === 401 || msg.id === 405) {
+              const attrStart = msg.id === 400 || msg.id === 405 ? 3 : 2;
+              const attributes = parseAttributes(msg.args, attrStart);
+              if (attributes.values.tag !== tag) return false;
+              this.applyTaggedTransferReply(msg, state, attributes);
+              return true;
+            }
+            return false;
+          },
+          this.config.commandTimeoutMs,
+          tag,
+        );
+        if (aborted) {
+          waiter.cancelled = true;
+          return { waiter, cancelled: true };
+        }
+        if (state.first?.ready) return { ready: state.first.ready };
+        if (state.waiter) return { waiter: state.waiter };
+        // 400/401 may follow its 211; keep the waiter and let dispatch resolve it.
+        return { waiter };
+      } catch (error) {
+        this.taggedTransfers.delete(tag);
+        waiter.reject(asWiredError(error, "TRANSFER_FAILED"));
+        throw error;
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
+    });
+
+    if (first.cancelled) {
+      if (usedTag && !this.taggedTransfers.get(usedTag)?.first?.ready) this.taggedTransfers.delete(usedTag);
+      throw cancelledError();
+    }
+    if (first.ready) return first.ready;
+    if (!first.waiter) throw new WiredError("INTERNAL_ERROR", "Transfer request completed without a reply");
+    try {
+      return await this.awaitTransferWaiter(first.waiter, signal);
+    } catch (error) {
+      if (usedTag) this.taggedTransfers.delete(usedTag);
+      throw error;
+    }
+  }
+
+  /** Wait for the 405 Transfer Ended of a tagged transfer, if the server granted transfers. */
+  async waitForTransferEnd(tag: string | undefined, signal?: AbortSignal, timeoutMs?: number): Promise<void> {
+    if (!tag) return;
+    const state = this.taggedTransfers.get(tag);
+    if (!state) return;
+    if (state.ended) {
+      const ended = state.ended;
+      this.taggedTransfers.delete(tag);
+      if (ended.code !== 0) throw WiredError.fromResult(ended.code, ended.attributes);
+      return;
+    }
+    const waitMs = timeoutMs ?? Math.max(30000, this.config.transferIdleTimeoutMs);
+    await new Promise<void>((resolve, reject) => {
+      let done = false;
+      const finish = (error?: Error): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        const index = state.waiters.indexOf(entry);
+        if (index !== -1) state.waiters.splice(index, 1);
+        if (error) reject(error);
+        else resolve();
+      };
+      const onAbort = (): void => finish(cancelledError());
+      const entry = {
+        resolve: () => {
+          this.taggedTransfers.delete(tag);
+          finish();
+        },
+        reject: (error: Error) => finish(error),
+      };
+      const timer = setTimeout(
+        () => finish(new WiredError("TRANSFER_TIMEOUT", `Timed out waiting for transfer end of ${tag}`)),
+        waitMs,
+      );
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      state.waiters.push(entry);
+      if (state.ended) {
+        const ended = state.ended;
+        if (ended.code !== 0) entry.reject(WiredError.fromResult(ended.code, ended.attributes));
+        else entry.resolve();
+      }
+    });
   }
 
   private async awaitTransferWaiter(waiter: TransferWaiter, signal?: AbortSignal): Promise<TransferReady> {
