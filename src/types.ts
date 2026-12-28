@@ -25,6 +25,10 @@ export interface AgreementParameters {
   time?: string;
   lines?: number;
   styles?: number;
+  pictures?: number;
+  "picture-size"?: number;
+  reactions?: number;
+  "image-size"?: number;
   [key: string]: string | number | undefined;
 }
 
@@ -129,6 +133,48 @@ export interface TransferReady {
   tag?: string;
 }
 
+export interface PictureInfo {
+  id: string;
+  type?: string;
+  size?: number;
+  name?: string;
+  path?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface ReactionSummary {
+  emoji: string;
+  count: number;
+  own?: boolean;
+}
+
+export interface ReactionInfo {
+  id: string;
+  emoji: string;
+  add: boolean;
+  nick: string;
+  login: string;
+  count: number;
+}
+
+export interface PictureReady {
+  picture: string;
+  hash: string;
+  type?: string;
+  size?: number;
+  name?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface PictureReceived {
+  picture: string;
+  type?: string;
+  width?: number;
+  height?: number;
+}
+
 export interface EntryInfo {
   conversation: string;
   id: string;
@@ -150,6 +196,50 @@ export interface EntryInfo {
   last_time?: string;
   unread?: number;
   board?: string;
+  pictures?: PictureInfo[];
+  reactions?: ReactionSummary[];
+}
+
+export interface ConnectInfo {
+  time: string;
+  nick: string;
+  login: string;
+  member?: boolean;
+}
+
+export interface ProfileLink {
+  name: string;
+  address: string;
+}
+
+export interface ProfileInfo {
+  login: string;
+  text?: string;
+  style?: string;
+  style_ranges?: StyleRange[];
+  image_base64?: string;
+  image_bytes?: number;
+  links?: ProfileLink[];
+  since?: string;
+  seen?: string;
+  hidden?: boolean;
+}
+
+export interface ApplicationInfo {
+  login: string;
+  date: string;
+  text: string;
+  ip?: string;
+}
+
+export interface NewFileInfo extends FileEntry {
+  id: string;
+  found: string;
+}
+
+export interface NewFilesResult {
+  files: NewFileInfo[];
+  more: boolean;
 }
 
 export interface AccessGrant {
@@ -217,6 +307,7 @@ export interface BoardWriteResult {
 export interface RegistrationResult {
   registered: boolean;
   login?: string;
+  waiting?: boolean;
 }
 
 export interface HubEvent {

@@ -33,7 +33,7 @@ const SERVER_SOURCE =
   path.join(homedir(), "Library", "Application Support", "Wired Server Test");
 const SERVER_BIN =
   process.env.WIRED_TEST_SERVER_BIN ??
-  "/Users/mathiasmauermann/Desktop/Wired-Tests/Build 5/Wired Server Test.app/Contents/MacOS/wired";
+  "/Users/mathiasmauermann/Desktop/Wired-Tests/Build 7/Wired Server Test.app/Contents/MacOS/wired";
 
 interface RawToolResult {
   content: CallToolResult["content"];
@@ -115,6 +115,17 @@ async function waitReady(rpc: Rpc, timeoutMs = 20000): Promise<any> {
   throw new Error(`Timed out waiting for ready client (${String(last)})`);
 }
 
+async function waitForEvent(rpc: Rpc, predicate: (event: any) => boolean, description: string, timeoutMs = 5000): Promise<any> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await rpc.call<any>("wired_events", { since: 0, limit: 500, wait_ms: 0 });
+    const found = result.events.find(predicate);
+    if (found) return found;
+    await Bun.sleep(100);
+  }
+  throw new Error(`Timed out waiting for ${description}`);
+}
+
 function serverErrorCode(result: any): number {
   return Number(result?.error?.server_code);
 }
@@ -184,6 +195,7 @@ async function configureServer(configPath: string, port: number): Promise<void> 
   config = config.replace(/^port\s*=.*$/m, `port = ${port}`);
   config = config.replace(/^address\s*=.*$/m, "");
   config = config.replace(/^zeroconf\s*=.*$/m, "zeroconf = no");
+  config = config.replace(/^new accounts\s*=.*$/m, "new accounts = approval");
   config = config.replace(/^port\s*=.*$/m, `address = 127.0.0.1\nport = ${port}`);
   await writeFile(configPath, config);
 }
@@ -286,6 +298,9 @@ let serverPort = 0;
 let lowCreated = false;
 let boardId: string | undefined;
 let accessBoardId: string | undefined;
+let applicationLogin: string | undefined;
+let applicationCreated = false;
+let pendingApprovalRpc: Rpc | undefined;
 const roots: string[] = [];
 
 async function startIsolatedServer(): Promise<void> {
@@ -475,6 +490,50 @@ try {
   const isolatedDeleteAgain = await admin.call<any>("wired_pages", { action: "delete", page_id: isolatedPage.id });
   check(isolatedDeleteAgain.accepted === true, "deleting already gone isolated page did not succeed");
 
+  step("account approval flow");
+  applicationLogin = `mcpapp-${suffix}`;
+  const applicationPassword = `pw-app-${suffix}`;
+  const registered = await admin.call<any>("wired_register", {
+    login: applicationLogin,
+    password: applicationPassword,
+    text: `Please approve ${suffix}`,
+  });
+  check(registered.waiting === true && registered.registered === false, "REGISTER approval did not wait");
+  const applicationEvent = await waitForEvent(
+    admin,
+    (event) => event.type === "application" && event.application?.login === applicationLogin,
+    "641 application event",
+  );
+  check(applicationEvent.application.text === `Please approve ${suffix}`, "641 application text mismatch");
+  const pendingRoot = await mkdtemp(path.join(tmpdir(), "wired-faults-pending-"));
+  roots.push(pendingRoot);
+  pendingApprovalRpc = await connectRpc({
+    ...baseEnv,
+    WIRED_LOCAL_ROOT: pendingRoot,
+    WIRED_USERNAME: applicationLogin,
+    WIRED_PASSWORD: applicationPassword,
+  });
+  const pendingStatus = await pendingApprovalRpc.call<any>("wired_status", {});
+  check(pendingStatus.connection.state === "auth_failed", "waiting applicant was not left unauthenticated");
+  check(Number(pendingStatus.connection.last_error?.code) === 545, "waiting applicant error was not 545");
+  await pendingApprovalRpc.close();
+  pendingApprovalRpc = undefined;
+  const applicationList = await admin.call<any>("wired_applications", { action: "list" });
+  check(applicationList.applications.some((app: any) => app.login === applicationLogin && app.text === `Please approve ${suffix}`), "APPLICATIONS missing waiting application");
+  await admin.call("wired_applications", { action: "decide", login: applicationLogin, approve: true });
+  applicationCreated = true;
+  const approvedRoot = await mkdtemp(path.join(tmpdir(), "wired-faults-approved-"));
+  roots.push(approvedRoot);
+  const approvedRpc = await connectRpc({
+    ...baseEnv,
+    WIRED_LOCAL_ROOT: approvedRoot,
+    WIRED_USERNAME: applicationLogin,
+    WIRED_PASSWORD: applicationPassword,
+  });
+  const approvedStatus = await waitReady(approvedRpc);
+  check(approvedStatus.self?.login === applicationLogin, "approved application could not log in");
+  await approvedRpc.close();
+
   step("cleanup isolated server");
   if (accessBoardId) await admin.call("wired_boards", { action: "delete", board_id: accessBoardId });
   accessBoardId = undefined;
@@ -482,6 +541,8 @@ try {
   boardId = undefined;
   if (lowCreated) await admin.call("wired_accounts", { action: "delete_user", name: lowLogin });
   lowCreated = false;
+  if (applicationCreated && applicationLogin) await admin.call("wired_accounts", { action: "delete_user", name: applicationLogin });
+  applicationCreated = false;
   process.stdout.write(`[e2e12-faults] PASS (${checks} assertions)\n`);
 } catch (error) {
   process.stderr.write(`[e2e12-faults] FAILED: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
@@ -497,9 +558,13 @@ try {
     try {
       if (lowCreated) await admin.call("wired_accounts", { action: "delete_user", name: lowLogin });
     } catch {}
+    try {
+      if (applicationCreated && applicationLogin) await admin.call("wired_accounts", { action: "delete_user", name: applicationLogin });
+    } catch {}
     await admin.close();
   }
   if (low) await low.close();
+  if (pendingApprovalRpc) await pendingApprovalRpc.close();
   if (proxyRpc) await proxyRpc.close();
   if (proxy) await proxy.close();
   await stopServer(serverProc);

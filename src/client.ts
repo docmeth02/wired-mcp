@@ -35,10 +35,17 @@ import {
   parseAgreement,
   parseBoardMessage,
   parseConversationAdvance,
+  parseApplication,
+  parseConnect,
   parseEntryMessage,
   parseEntryRemoved,
   parseInvitationCode,
   parseMarker,
+  parseNewFile,
+  parsePictureReady,
+  parsePictureReceived,
+  parsePicturesAttribute,
+  parseProfile,
   parseStoredPage,
 } from "./protocol.ts";
 import {
@@ -52,8 +59,10 @@ import {
 import { normalizeRemotePath } from "./remote-path.ts";
 import { parseStyleRanges } from "./style.ts";
 import type {
+  ApplicationInfo,
   ChatInfo,
   ClientInfo,
+  ConnectInfo,
   EventGap,
   EventsOptions,
   EventsResult,
@@ -69,6 +78,11 @@ import type {
   EntryInfo,
   InvitationCodeInfo,
   MarkerInfo,
+  NewFilesResult,
+  PictureInfo,
+  PictureReady,
+  ProfileInfo,
+  ReactionInfo,
   RegistrationResult,
   ServerInfo,
   StoredPageInfo,
@@ -137,6 +151,13 @@ interface TaggedTransfer {
   first?: { ready?: TransferReady; queued?: number };
   ended?: { code: number; attributes: ParsedAttributes };
   waiters: Array<{ resolve: (value: { code: number; attributes: ParsedAttributes }) => void; reject: (error: Error) => void }>;
+}
+
+interface PictureWaiter {
+  resolve: (value: { picture: string; code: number; type?: string; width?: number; height?: number }) => void;
+  reject: (error: Error) => void;
+  timer?: ReturnType<typeof setTimeout>;
+  cleanup: () => void;
 }
 
 function asWiredError(error: unknown, fallbackCode: string): WiredError {
@@ -276,6 +297,7 @@ export class WiredClient {
   agreement?: WireAgreement;
   serverInfo?: ServerInfo;
   selfUid?: number;
+  lastSessionStart?: string;
   tlsMismatch?: { expected: string; actual: string };
 
   private socket?: TLSSocket;
@@ -308,6 +330,7 @@ export class WiredClient {
   private changeWaiters = new Set<() => void>();
 
   private transferWaiters: TransferWaiter[] = [];
+  private pictureWaiters = new Map<string, PictureWaiter>();
   private connectionAbort = new AbortController();
 
   constructor(config: WiredConfig) {
@@ -329,6 +352,24 @@ export class WiredClient {
 
   hasCapability(name: string): boolean {
     return this.agreement?.capabilities[name] !== undefined;
+  }
+
+  capabilityVersion(name: string): number | undefined {
+    return this.agreement?.capabilities[name];
+  }
+
+  hasCapabilityVersion(name: string, version: number): boolean {
+    return (this.agreement?.capabilities[name] ?? 0) >= version;
+  }
+
+  requireCapabilityVersion(name: string, version: number): void {
+    this.requireCapability(name);
+    if (!this.hasCapabilityVersion(name, version)) {
+      throw new WiredError(
+        "CAPABILITY_UNAVAILABLE",
+        `Server did not grant Wired 1.2 capability ${name} version ${version} or newer`,
+      );
+    }
   }
 
   get maxTextBytes(): number {
@@ -515,7 +556,7 @@ export class WiredClient {
       this.connecting = false;
       if (gen !== this.gen) return;
       const wiredError = asWiredError(error, "CONNECTION_FAILED");
-      const authFailed = wiredError.serverCode === 510 || wiredError.serverCode === 511;
+      const authFailed = wiredError.serverCode === 510 || wiredError.serverCode === 511 || wiredError.serverCode === 545;
       this.finishDisconnect(gen, wiredError, authFailed);
     }
   }
@@ -555,6 +596,7 @@ export class WiredClient {
 
     this.agreement = undefined;
     this.rights = undefined;
+    this.lastSessionStart = undefined;
     this.nextTag = 1;
     const frames: Buffer[] = [];
     // CLIENT must precede USER. A Wired 1.1/2.0 server ignores the second field.
@@ -571,6 +613,8 @@ export class WiredClient {
 
     const login = this.armPending<number>("PASS", this.config.loginTimeoutMs, (msg, ctx) => {
       if (msg.id === 201) {
+        const attributes = parseAttributes(msg.args, 1);
+        if (attributes.values.last !== undefined) this.lastSessionStart = attributes.values.last;
         ctx.resolve(numField(msg.args[0]));
         return true;
       }
@@ -714,6 +758,11 @@ export class WiredClient {
       transfer.waiter?.reject(error);
     }
     this.taggedTransfers.clear();
+    for (const waiter of this.pictureWaiters.values()) {
+      waiter.cleanup();
+      waiter.reject(error);
+    }
+    this.pictureWaiters.clear();
 
     this.state = authFailed ? "auth_failed" : "disconnected";
     if (options?.manual) {
@@ -1111,6 +1160,7 @@ export class WiredClient {
     if (msg.id === 400 || msg.id === 401 || msg.id === 405) {
       logDebug(this.config.debug, `recv transfer msg ${msg.raw.slice(0, 240)} pending=${this.pending?.command ?? "none"}`);
     }
+    if (msg.id === 404 && this.routePictureReply(msg)) return;
     if (this.pending) {
       if (this.pending.accept(msg)) return;
     }
@@ -1202,6 +1252,22 @@ export class WiredClient {
     }
   }
 
+  private routePictureReply(msg: WireMessage): boolean {
+    if (msg.id !== 404) return false;
+    const received = parsePictureReceived(msg.args);
+    if (!received) return false;
+    const waiter = this.pictureWaiters.get(received.picture);
+    if (!waiter) return false;
+    this.pictureWaiters.delete(received.picture);
+    waiter.cleanup();
+    if (received.code !== 0) {
+      waiter.reject(WiredError.fromResult(received.code, parseAttributes(msg.args, 2)));
+    } else {
+      waiter.resolve(received);
+    }
+    return true;
+  }
+
   private handleAsyncMessage(msg: WireMessage): void {
     const args = msg.args;
     switch (msg.id) {
@@ -1238,6 +1304,8 @@ export class WiredClient {
         const styleRanges = style ? parseStyleRanges(message, style) : [];
         const id = attrId64(attributes, "id");
         const time = attributes.values.time;
+        const reply = attrId64(attributes, "reply");
+        const pictures = parsePicturesAttribute(attributes.values.pictures);
         const payload: Record<string, unknown> = {
           chat,
           user,
@@ -1246,6 +1314,8 @@ export class WiredClient {
           ...(time !== undefined ? { time } : {}),
           ...(style !== undefined && style !== "" ? { style } : {}),
           ...(styleRanges.length > 0 ? { style_ranges: styleRanges } : {}),
+          ...(reply !== undefined ? { reply } : {}),
+          ...(pictures.length > 0 ? { pictures } : {}),
         };
         this.appendEvent(msg.id === 300 ? "chat" : "action", payload, msg.id);
         return;
@@ -1265,6 +1335,7 @@ export class WiredClient {
         const style = attributes.values.style;
         const styleRanges = style ? parseStyleRanges(message, style) : [];
         const pageId = attrId64(attributes, "id");
+        const pictures = parsePicturesAttribute(attributes.values.pictures);
         const payload: Record<string, unknown> = {
           user: numField(args[0]),
           message,
@@ -1273,6 +1344,7 @@ export class WiredClient {
           ...(styleRanges.length > 0 ? { style_ranges: styleRanges } : {}),
           ...(attrBoolean(attributes, "page") === true ? { page: true } : {}),
           ...(pageId !== undefined ? { id: pageId } : {}),
+          ...(pictures.length > 0 ? { pictures } : {}),
         };
         this.appendEvent("private_message", payload, 305);
         return;
@@ -1420,6 +1492,32 @@ export class WiredClient {
         if (isConversationRef(conversation)) {
           this.appendEvent("entries_outdated", { conversation }, 357);
         }
+        return;
+      }
+      case 355: {
+        const id = args[0] ?? "";
+        const emoji = args[1] ?? "";
+        if (/^[1-9]\d{0,18}$/.test(id) && emoji) {
+          const reaction: ReactionInfo = {
+            id,
+            emoji,
+            add: args[2] === "1" || args[2]?.toLowerCase() === "true",
+            nick: args[3] ?? "",
+            login: args[4] ?? "",
+            count: numField(args[5]),
+          };
+          this.appendEvent("reaction", { ...reaction }, 355);
+        }
+        return;
+      }
+      case 404: {
+        const received = parsePictureReceived(args);
+        if (received) this.appendEvent("picture_result", { picture: received }, 404);
+        return;
+      }
+      case 641: {
+        const application = parseApplication(args);
+        if (application) this.appendEvent("application", { application }, 641);
         return;
       }
       case 360: {
@@ -2248,6 +2346,308 @@ export class WiredClient {
     };
   }
 
+  async react(idInput: string | number, emoji: string, add: boolean): Promise<void> {
+    this.requireCapabilityVersion("change", 2);
+    const id = normalizeId64Input(idInput, "id");
+    await this.runTagged<unknown>("REACT", [id, emoji, add ? "1" : "0"]);
+  }
+
+  async reactions(idInput: string | number): Promise<ReactionInfo[]> {
+    this.requireCapabilityVersion("change", 2);
+    const id = normalizeId64Input(idInput, "id");
+    const result: ReactionInfo[] = [];
+    await this.runTagged<ReactionInfo[]>("REACTIONS", [id], undefined, (msg) => {
+      if (msg.id === 355) {
+        const args = msg.args;
+        if (args[0] && args[1]) {
+          result.push({
+            id: args[0],
+            emoji: args[1],
+            add: args[2] === "1" || args[2]?.toLowerCase() === "true",
+            nick: args[3] ?? "",
+            login: args[4] ?? "",
+            count: numField(args[5]),
+          });
+        }
+        return true;
+      }
+      return false;
+    });
+    return result;
+  }
+
+  async getProfile(login: string): Promise<ProfileInfo> {
+    this.requireCapability("profile");
+    let profile: ProfileInfo | undefined;
+    await this.runTagged<unknown>("PROFILE", [login], undefined, (msg, ctx) => {
+      if (msg.id === 371) {
+        const parsed = parseProfile(msg.args);
+        if (parsed) {
+          profile = parsed;
+          ctx.resolve(parsed);
+        }
+        return true;
+      }
+      return false;
+    });
+    if (!profile) throw new WiredError("PROTOCOL_ERROR", "Server did not return a profile");
+    return profile;
+  }
+
+  async setProfile(attributes: OutgoingAttribute[]): Promise<void> {
+    this.requireCapability("profile");
+    await this.runTagged<unknown>("SETPROFILE", [], attributes);
+  }
+
+  async connects(limit?: number): Promise<ConnectInfo[]> {
+    this.requireCapability("profile");
+    const attributes: OutgoingAttribute[] = [];
+    if (limit !== undefined) {
+      if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+        throw new WiredError("INVALID_ARGUMENT", "limit must be between 1 and 200");
+      }
+      attributes.push(["limit", String(limit)]);
+    }
+    const result: ConnectInfo[] = [];
+    await this.runTagged<ConnectInfo[]>("CONNECTS", [], attributes.length > 0 ? attributes : undefined, (msg) => {
+      if (msg.id === 370) {
+        const parsed = parseConnect(msg.args);
+        if (parsed) result.push(parsed);
+        return true;
+      }
+      return false;
+    });
+    return result;
+  }
+
+  async newFiles(
+    since: string,
+    options?: { before?: string; limit?: number },
+  ): Promise<NewFilesResult> {
+    this.requireCapability("files");
+    const attributes: OutgoingAttribute[] = [];
+    if (options?.before !== undefined) {
+      if (!/^[1-9]\d{0,18}$/.test(options.before)) throw new WiredError("INVALID_ARGUMENT", "before must be a file id");
+      attributes.push(["before", options.before]);
+    }
+    if (options?.limit !== undefined) {
+      if (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 1000) {
+        throw new WiredError("INVALID_ARGUMENT", "limit must be between 1 and 1000");
+      }
+      attributes.push(["limit", String(options.limit)]);
+    }
+    const files: NewFilesResult["files"] = [];
+    const result = await this.runTagged<unknown>(
+      "NEWFILES",
+      [since],
+      attributes.length > 0 ? attributes : undefined,
+      (msg) => {
+        if (msg.id === 420) {
+          const parsed = parseNewFile(msg.args);
+          if (parsed) {
+            parsed.typeName = FILE_TYPE_NAMES[parsed.type] ?? "unknown";
+            files.push(parsed);
+          }
+          return true;
+        }
+        return false;
+      },
+      Math.max(this.config.commandTimeoutMs, 120000),
+    );
+    return { files, more: attrBoolean(result.attributes, "more") === true };
+  }
+
+  async listApplications(): Promise<ApplicationInfo[]> {
+    this.requireCapabilityVersion("account", 2);
+    const result: ApplicationInfo[] = [];
+    await this.runTagged<ApplicationInfo[]>("APPLICATIONS", [], undefined, (msg) => {
+      if (msg.id === 640) {
+        const parsed = parseApplication(msg.args);
+        if (parsed) result.push(parsed);
+        return true;
+      }
+      return false;
+    });
+    return result;
+  }
+
+  async decideApplication(login: string, approve: boolean): Promise<void> {
+    this.requireCapabilityVersion("account", 2);
+    await this.runTagged<unknown>("DECIDE", [login, approve ? "1" : "0"]);
+  }
+
+  private waitForPictureReceived(
+    pictureId: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<{ picture: string; code: number; type?: string; width?: number; height?: number }> {
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
+      const cleanup = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const finish = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        this.pictureWaiters.delete(pictureId);
+        fn();
+      };
+      const onAbort = (): void => finish(() => reject(cancelledError()));
+      const waiter: PictureWaiter = {
+        resolve: (value) => finish(() => resolve(value)),
+        reject: (error) => finish(() => reject(error)),
+        cleanup,
+      };
+      if (signal?.aborted) {
+        finish(() => reject(cancelledError()));
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(
+        () => finish(() => reject(new WiredError("PICTURE_TIMEOUT", "Timed out waiting for picture upload result"))),
+        timeoutMs,
+      );
+      this.pictureWaiters.set(pictureId, waiter);
+    });
+  }
+
+  async attachPicture(name: string, data: Buffer, signal?: AbortSignal): Promise<{
+    picture: string;
+    type?: string;
+    size: number;
+    name?: string;
+    width?: number;
+    height?: number;
+  }> {
+    this.requireCapability("pictures");
+    if (data.length === 0) throw new WiredError("INVALID_ARGUMENT", "Picture is empty");
+    let ready: PictureReady | undefined;
+    await this.runTagged<unknown>("ATTACH", [name, String(data.length)], undefined, (msg, ctx) => {
+      if (msg.id === 403) {
+        const parsed = parsePictureReady(msg.args);
+        if (parsed) {
+          ready = parsed;
+          ctx.resolve(parsed);
+        }
+        return true;
+      }
+      return false;
+    });
+    if (!ready) throw new WiredError("PROTOCOL_ERROR", "Server did not return picture upload key");
+    const waiter = this.waitForPictureReceived(
+      ready.picture,
+      Math.max(30000, this.config.transferIdleTimeoutMs),
+      signal,
+    );
+    let conn: TransferConnection | undefined;
+    try {
+      conn = await this.openTransferConnection(ready.hash, signal);
+      const socket = conn.socket;
+      socket.setTimeout(this.config.transferIdleTimeoutMs, () => {
+        socket.destroy(new WiredError("TRANSFER_TIMEOUT", "Picture upload timed out"));
+      });
+      await new Promise<void>((resolve, reject) => {
+        if (socket.destroyed) {
+          reject(new WiredError("TRANSFER_FAILED", "Transfer connection closed"));
+          return;
+        }
+        const onError = (error: Error): void => {
+          socket.removeListener("error", onError);
+          reject(new WiredError("TRANSFER_FAILED", `Picture upload failed: ${error.message}`, { cause: error }));
+        };
+        socket.once("error", onError);
+        socket.write(data, (error?: Error | null) => {
+          socket.removeListener("error", onError);
+          if (error) reject(new WiredError("TRANSFER_FAILED", `Picture upload failed: ${error.message}`, { cause: error }));
+          else resolve();
+        });
+      });
+      socket.end();
+      const received = await waiter;
+      return {
+        picture: ready.picture,
+        ...(received.type !== undefined ? { type: received.type } : {}),
+        size: data.length,
+        ...(ready.name !== undefined ? { name: ready.name } : {}),
+        ...(received.width !== undefined ? { width: received.width } : {}),
+        ...(received.height !== undefined ? { height: received.height } : {}),
+      };
+    } catch (error) {
+      const pending = this.pictureWaiters.get(ready.picture);
+      if (pending) {
+        this.pictureWaiters.delete(ready.picture);
+        pending.reject(asWiredError(error, "PICTURE_FAILED"));
+      }
+      throw asWiredError(error, "PICTURE_FAILED");
+    } finally {
+      conn?.dispose();
+      if (conn && !conn.socket.destroyed) conn.socket.destroy();
+    }
+  }
+
+  async getPicture(idInput: string | number, signal?: AbortSignal): Promise<{ picture: PictureReady; bytes: Buffer }> {
+    this.requireCapability("pictures");
+    const id = normalizeId64Input(idInput, "picture_id");
+    let ready: PictureReady | undefined;
+    await this.runTagged<unknown>("PICTURE", [id], undefined, (msg, ctx) => {
+      if (msg.id === 403) {
+        const parsed = parsePictureReady(msg.args);
+        if (parsed) {
+          ready = parsed;
+          ctx.resolve(parsed);
+        }
+        return true;
+      }
+      return false;
+    });
+    if (!ready) throw new WiredError("PROTOCOL_ERROR", "Server did not return picture transfer key");
+    const conn = await this.openTransferConnection(ready.hash, signal);
+    const socket = conn.socket;
+    const chunks: Buffer[] = [];
+    let received = 0;
+    const onAbort = (): void => {
+      socket.destroy();
+    };
+    if (conn.signal.aborted) onAbort();
+    else conn.signal.addEventListener("abort", onAbort, { once: true });
+    socket.setTimeout(this.config.transferIdleTimeoutMs, () => {
+      socket.destroy(new WiredError("TRANSFER_TIMEOUT", "Picture download timed out"));
+    });
+    try {
+      for await (const raw of socket as AsyncIterable<Buffer | string>) {
+        const chunk = typeof raw === "string" ? Buffer.from(raw) : raw;
+        received += chunk.length;
+        if (ready.size !== undefined && received > ready.size) {
+          throw new WiredError("TRANSFER_SIZE_MISMATCH", `Picture download exceeded expected ${ready.size} bytes`);
+        }
+        chunks.push(chunk);
+      }
+      if (conn.signal.aborted) throw new WiredError("CANCELLED", "Picture download cancelled");
+      if (ready.size !== undefined && received !== ready.size) {
+        throw new WiredError(
+          "TRANSFER_INCOMPLETE",
+          `Picture download ended after ${received} of ${ready.size} bytes`,
+          { details: { expected: ready.size, received } },
+        );
+      }
+      return { picture: ready, bytes: Buffer.concat(chunks) };
+    } catch (error) {
+      if (error instanceof WiredError) throw error;
+      throw new WiredError("TRANSFER_FAILED", `Picture download failed: ${toErrorMessage(error)}`, { cause: error });
+    } finally {
+      conn.signal.removeEventListener("abort", onAbort);
+      socket.setTimeout(0);
+      conn.dispose();
+      if (!socket.destroyed) socket.destroy();
+    }
+  }
+
   async listCodes(): Promise<InvitationCodeInfo[]> {
     this.requireCapability("account");
     const codes: InvitationCodeInfo[] = [];
@@ -2345,7 +2745,7 @@ export class WiredClient {
   /**
    * Register an account on a fresh connection before logging in. Does not disturb the main session.
    */
-  async registerAccount(login: string, password: string, code?: string): Promise<RegistrationResult> {
+  async registerAccount(login: string, password: string, code?: string, text?: string): Promise<RegistrationResult> {
     const socket = await this.openTls(this.config.port, this.config.connectTimeoutMs);
     const decoder = new FrameDecoder();
     const frames: WireMessage[] = [];
@@ -2425,11 +2825,20 @@ export class WiredClient {
       if (!agreement || agreement.capabilities.account === undefined) {
         throw new WiredError("CAPABILITY_UNAVAILABLE", "Server did not grant Wired 1.2 account capability");
       }
-      const attributes: OutgoingAttribute[] | undefined =
-        code !== undefined && code !== "" ? [["code", code]] : undefined;
+      if (text !== undefined && (agreement.capabilities.account ?? 0) < 2) {
+        throw new WiredError("CAPABILITY_UNAVAILABLE", "REGISTER text needs Wired 1.2 account version 2");
+      }
+      const attributes: OutgoingAttribute[] = [];
+      if (code !== undefined && code !== "") attributes.push(["code", code]);
+      if (text !== undefined) attributes.push(["text", text]);
       await this.writeSocket(
         socket,
-        encodeTaggedCommand("1", "REGISTER", [login, passwordToken(password)], attributes),
+        encodeTaggedCommand(
+          "1",
+          "REGISTER",
+          [login, passwordToken(password)],
+          attributes.length > 0 ? attributes : undefined,
+        ),
       );
       for (;;) {
         const message = await receive(this.config.commandTimeoutMs);
@@ -2437,7 +2846,8 @@ export class WiredClient {
           const codeValue = Number(message.args[1]);
           const resultAttributes = parseAttributes(message.args, 2);
           if (codeValue !== 0) throw WiredError.fromResult(codeValue, resultAttributes);
-          return { registered: true, login };
+          const waiting = attrBoolean(resultAttributes, "waiting");
+          return { registered: waiting !== true, login, ...(waiting === true ? { waiting: true } : {}) };
         }
         if (message.id === 510 || message.id === 514 || message.id === 543 || message.id === 544) {
           throw WiredError.fromServer(message.id, message.args);
@@ -2551,6 +2961,7 @@ export class WiredClient {
       idle: self?.idle ?? null,
       admin: self?.admin ?? null,
       has_image: self?.hasImage ?? false,
+      last_session_start: this.lastSessionStart ?? null,
     };
     const chats = [...this.chats.values()].map((chat) => ({
       id: chat.id,

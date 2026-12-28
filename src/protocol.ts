@@ -7,10 +7,18 @@ import {
 import type {
   AccessGrant,
   AgreementParameters,
+  ApplicationInfo,
   BoardInfo,
+  ConnectInfo,
   EntryInfo,
   InvitationCodeInfo,
   MarkerInfo,
+  NewFileInfo,
+  PictureInfo,
+  PictureReady,
+  ProfileInfo,
+  ProfileLink,
+  ReactionSummary,
   StoredPageInfo,
   WireAgreement,
 } from "./types.ts";
@@ -19,14 +27,17 @@ import { WiredError } from "./errors.ts";
 
 /** Capabilities implemented by this client for Wired 2.1 (RFC 4, appendix A.4). */
 export const OFFERED_CAPABILITIES: Readonly<Record<string, number>> = {
-  account: 1,
+  account: 2,
   page: 1,
   rights: 1,
   transfers: 1,
   entries: 1,
   style: 1,
   boards: 1,
-  change: 1,
+  change: 2,
+  profile: 1,
+  files: 1,
+  pictures: 1,
 };
 
 export const EXTENSION_OFFER = `x1 draft=1 ${Object.entries(OFFERED_CAPABILITIES)
@@ -37,6 +48,7 @@ const CAPABILITY_NEEDS: Record<string, string> = {
   style: "entries",
   boards: "entries",
   change: "entries",
+  pictures: "entries",
 };
 
 const LIMIT_PARAMETERS = new Set([
@@ -189,7 +201,174 @@ function parseEntryFields(fields: string[], offset: number): EntryInfo | undefin
   if (unread !== undefined) entry.unread = unread;
   const board = attrId64(attributes, "board");
   if (board !== undefined) entry.board = board;
+  const picturesRaw = attributes.values.pictures;
+  if (picturesRaw !== undefined && picturesRaw !== "") {
+    const pictures = parsePicturesAttribute(picturesRaw);
+    if (pictures.length > 0) entry.pictures = pictures;
+  }
+  const reactionsRaw = attributes.values.reactions;
+  if (reactionsRaw !== undefined && reactionsRaw !== "") {
+    const reactions = parseReactionSummary(reactionsRaw);
+    if (reactions.length > 0) entry.reactions = reactions;
+  }
   return entry;
+}
+
+export function parsePicturesAttribute(raw: string | undefined): PictureInfo[] {
+  if (!raw) return [];
+  const result: PictureInfo[] = [];
+  for (const row of raw.split("\x1d")) {
+    if (!row) continue;
+    const fields = row.split("\x1e");
+    const id = fields[0];
+    if (!id || !/^[1-9]\d{0,18}$/.test(id)) continue;
+    const picture: PictureInfo = { id };
+    if (fields[1] !== undefined && fields[1] !== "") picture.type = fields[1];
+    if (fields[2] !== undefined && /^\d+$/.test(fields[2])) picture.size = Number(fields[2]);
+    if (fields[3] !== undefined) picture.name = fields[3];
+    if (fields[4] !== undefined) picture.path = fields[4];
+    if (fields[5] !== undefined && /^\d+$/.test(fields[5])) picture.width = Number(fields[5]);
+    if (fields[6] !== undefined && /^\d+$/.test(fields[6])) picture.height = Number(fields[6]);
+    result.push(picture);
+  }
+  return result;
+}
+
+export function parseReactionSummary(raw: string | undefined): ReactionSummary[] {
+  if (!raw) return [];
+  const result: ReactionSummary[] = [];
+  for (const token of raw.split(" ")) {
+    if (!token) continue;
+    const parts = token.split(":");
+    if (parts.length < 2) continue;
+    const emoji = parts[0] ?? "";
+    const countRaw = parts[1] ?? "";
+    if (!emoji || !/^\d+$/.test(countRaw)) continue;
+    const count = Number(countRaw);
+    if (!Number.isFinite(count) || count <= 0) continue;
+    const own = parts[2] === "1";
+    result.push({ emoji, count, ...(own ? { own: true } : {}) });
+  }
+  return result;
+}
+
+export function parseConnect(args: string[]): ConnectInfo | undefined {
+  const time = args[0];
+  const nick = args[1];
+  const login = args[2];
+  if (time === undefined || nick === undefined || login === undefined) return undefined;
+  const attributes = parseAttributes(args, 3);
+  const member = attrBoolean(attributes, "member");
+  return { time, nick, login, ...(member !== undefined ? { member } : {}) };
+}
+
+export function parseApplication(args: string[]): ApplicationInfo | undefined {
+  const login = args[0];
+  const date = args[1];
+  const text = args[2];
+  if (login === undefined || date === undefined || text === undefined) return undefined;
+  const attributes = parseAttributes(args, 3);
+  const ip = attributes.values.ip;
+  return { login, date, text, ...(ip !== undefined ? { ip } : {}) };
+}
+
+export function parseProfile(args: string[]): ProfileInfo | undefined {
+  const login = args[0];
+  if (login === undefined) return undefined;
+  const attributes = parseAttributes(args, 1);
+  const text = attributes.values.text;
+  const style = attributes.values.style;
+  const profile: ProfileInfo = { login };
+  if (text !== undefined) profile.text = text;
+  if (style !== undefined && style !== "") {
+    profile.style = style;
+    if (text !== undefined) {
+      const ranges = parseStyleRanges(text, style);
+      if (ranges.length > 0) profile.style_ranges = ranges;
+    }
+  }
+  const image = attributes.values.image;
+  if (image !== undefined && image !== "") {
+    profile.image_base64 = image;
+    profile.image_bytes = Buffer.from(image, "base64").length;
+  }
+  const linksRaw = attributes.values.links;
+  if (linksRaw !== undefined && linksRaw !== "") {
+    const links: ProfileLink[] = [];
+    for (const row of linksRaw.split("\x1d")) {
+      if (!row) continue;
+      const fields = row.split("\x1e");
+      const name = fields[0] ?? "";
+      const address = fields[1] ?? "";
+      if (name && address) links.push({ name, address });
+    }
+    if (links.length > 0) profile.links = links;
+  }
+  if (attributes.values.since !== undefined) profile.since = attributes.values.since;
+  if (attributes.values.seen !== undefined) profile.seen = attributes.values.seen;
+  const hidden = attrBoolean(attributes, "hidden");
+  if (hidden !== undefined) profile.hidden = hidden;
+  return profile;
+}
+
+export function parsePictureReady(args: string[]): PictureReady | undefined {
+  const picture = args[0];
+  const hash = args[1];
+  if (!picture || !/^[1-9]\d{0,18}$/.test(picture) || !hash) return undefined;
+  const attributes = parseAttributes(args, 2);
+  const ready: PictureReady = { picture, hash };
+  if (attributes.values.type !== undefined) ready.type = attributes.values.type;
+  const size = attrNumber(attributes, "size");
+  if (size !== undefined) ready.size = size;
+  if (attributes.values.name !== undefined) ready.name = attributes.values.name;
+  const width = attrNumber(attributes, "width");
+  if (width !== undefined) ready.width = width;
+  const height = attrNumber(attributes, "height");
+  if (height !== undefined) ready.height = height;
+  return ready;
+}
+
+export function parsePictureReceived(args: string[]): {
+  picture: string;
+  code: number;
+  type?: string;
+  width?: number;
+  height?: number;
+} | undefined {
+  const picture = args[0];
+  const codeRaw = args[1] ?? "";
+  if (!picture || !/^[1-9]\d{0,18}$/.test(picture) || !/^\d+$/.test(codeRaw)) return undefined;
+  const attributes = parseAttributes(args, 2);
+  const width = attrNumber(attributes, "width");
+  const height = attrNumber(attributes, "height");
+  return {
+    picture,
+    code: Number(codeRaw),
+    ...(attributes.values.type !== undefined ? { type: attributes.values.type } : {}),
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+  };
+}
+
+export function parseNewFile(args: string[]): NewFileInfo | undefined {
+  const path = args[0] ?? "";
+  const type = Number(args[1] ?? "");
+  const size = Number(args[2] ?? "");
+  if (!path || !Number.isFinite(type)) return undefined;
+  const attributes = parseAttributes(args, 5);
+  const id = attrId64(attributes, "id");
+  const found = attributes.values.found;
+  if (id === undefined || found === undefined) return undefined;
+  return {
+    path,
+    type,
+    typeName: "",
+    size: Number.isFinite(size) ? size : 0,
+    created: args[3] ?? "",
+    modified: args[4] ?? "",
+    id,
+    found,
+  };
 }
 
 export function parseEntryMessage(args: string[]): EntryInfo | undefined {

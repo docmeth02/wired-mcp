@@ -16,6 +16,11 @@ export const RIGHT_NAMES = [
   "read-boards",
   "start-topics",
   "write-replies",
+  "react",
+  "edit-profile",
+  "read-connects",
+  "send-pictures",
+  "hide-activity",
 ] as const;
 
 export type RightName = (typeof RIGHT_NAMES)[number];

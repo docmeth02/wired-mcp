@@ -131,7 +131,7 @@ export function registerProtocol12Tools(server: McpServer, client: WiredClient):
     {
       title: "Edit Wired 1.2 entry",
       description:
-        "Replace the text and formatting of your own entry (EDIT, Wired 1.2 change capability). On boards title changes the topic title (empty removes it); style is the formatted-text attribute; absent style removes formatting. Requires WIRED_ALLOW_WRITE=1.",
+        "Replace the text and formatting of your own entry (EDIT, Wired 1.2 change capability). Wired 2.1 allows multiline text; text may be empty when the entry still has a picture. On boards title changes the topic title (empty removes it); style is the formatted-text attribute; absent style removes formatting. Requires WIRED_ALLOW_WRITE=1.",
       inputSchema: {
         id: idInput.describe("Entry id64"),
         text: z.string().describe("Replacement text"),
@@ -144,7 +144,7 @@ export function registerProtocol12Tools(server: McpServer, client: WiredClient):
         requirePermission(client, "write", "wired_entry_edit");
         await ensureReady(client, extra as ExtraLike);
         const id = needId(args.id, "id", "edit");
-        const text = prepareText(client, args.text, "text");
+        const text = prepareText(client, args.text, "text", { allowEmpty: true });
         const attributes = [
           ...(args.title !== undefined
             ? [["title", prepareText(client, args.title, "title", { kind: "line", allowEmpty: true, maxBytes: 200 })] as OutgoingAttribute]
@@ -241,13 +241,14 @@ export function registerProtocol12Tools(server: McpServer, client: WiredClient):
     {
       title: "Write Wired 1.2 board topic or reply",
       description:
-        "Create a topic (conversation b<id>) or reply in a topic (conversation t<id>) with WRITE (Wired 1.2 boards capability). Optional title for a new topic, reply=entry id64 on boards, style formatted text. Empty text is refused unless pictures (not part of 2.1). Requires WIRED_ALLOW_WRITE=1.",
+        "Create a topic (conversation b<id>) or reply in a topic (conversation t<id>) with WRITE (Wired 1.2 boards capability). Optional title for a new topic, reply=entry id64 on boards, style formatted text, and multiline text. Text may be empty with picture_ids. Requires WIRED_ALLOW_WRITE=1.",
       inputSchema: {
         conversation: z.string().min(1).describe("b<board_id> for a new topic or t<topic_id> for a reply"),
-        text: z.string().describe("Topic/reply text"),
+        text: z.string().describe("Topic/reply text (may be empty with picture_ids)"),
         title: z.string().optional().describe("Topic title (new topic only)"),
         reply: idInput.optional().describe("Entry id64 to answer (defaults to the topic's first entry)"),
         style: z.string().optional().describe("Formatted-text style attribute"),
+        picture_ids: z.array(idInput).optional().describe("Picture ids from wired_pictures upload"),
       },
     },
     async (args, extra) =>
@@ -258,7 +259,8 @@ export function registerProtocol12Tools(server: McpServer, client: WiredClient):
         if (!conversation.startsWith("b") && !conversation.startsWith("t")) {
           throw new WiredError("INVALID_ARGUMENT", "conversation must be b<id> or t<id>");
         }
-        const text = prepareText(client, args.text, "text");
+        const pictureIds = (args.picture_ids ?? []).map((id) => normalizeId64Input(id, "picture_id"));
+        const text = prepareText(client, args.text, "text", { allowEmpty: pictureIds.length > 0 });
         const attributes: OutgoingAttribute[] = [];
         if (args.title !== undefined) {
           attributes.push(["title", prepareText(client, args.title, "title", { kind: "line", maxBytes: 200 })]);
@@ -267,6 +269,12 @@ export function registerProtocol12Tools(server: McpServer, client: WiredClient):
           attributes.push(["reply", normalizeId64Input(args.reply, "reply")]);
         }
         attributes.push(...buildStyleAttributes(client, text, args.style));
+        if (pictureIds.length > 0) {
+          if (!client.hasCapability("pictures")) {
+            throw new WiredError("CAPABILITY_UNAVAILABLE", "Pictures need Wired 1.2 pictures capability");
+          }
+          attributes.push(["pictures", pictureIds.join("\x1d")]);
+        }
         const result = await client.writeBoard(conversation, text, attributes);
         return jsonResult(result);
       }),
@@ -309,18 +317,22 @@ export function registerProtocol12Tools(server: McpServer, client: WiredClient):
     {
       title: "Register Wired 1.2 account",
       description:
-        "Create a Wired 1.2 account with REGISTER on a fresh connection before login (needs account capability; server register mode off/invite/open). password is plaintext and hashed client-side; code is required in invite mode. Does not affect the current session. Requires WIRED_ALLOW_WRITE=1.",
+        "Create a Wired 1.2 account with REGISTER on a fresh connection before login (needs account capability; server register mode off/invite/open/approval). password is plaintext and hashed client-side; code is required in invite mode; text is an optional introduction for approval mode (waiting=true means an admin must approve). Does not affect the current session. Requires WIRED_ALLOW_WRITE=1.",
       inputSchema: {
         login: z.string().min(1).describe("New account login (1-32 allowed characters)"),
         password: z.string().min(1).describe("Plaintext password; at least 8 characters recommended"),
         code: z.string().optional().describe("Invitation code for invite mode"),
+        text: z.string().optional().describe("Optional introduction for account approval (up to 1000 bytes)"),
       },
     },
     async (args) =>
       runTool(async () => {
         requirePermission(client, "write", "wired_register");
         if (!args.password) throw new WiredError("INVALID_ARGUMENT", "password must not be empty");
-        const result = await client.registerAccount(args.login, args.password, args.code);
+        const text = args.text !== undefined
+          ? prepareText(client, args.text, "text", { allowEmpty: true, maxBytes: 1000 })
+          : undefined;
+        const result = await client.registerAccount(args.login, args.password, args.code, text);
         return jsonResult(result);
       }),
   );

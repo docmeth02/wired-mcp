@@ -7,6 +7,7 @@ import type { WiredClient } from "./client.ts";
 import { prepareText, requirePermission, styleAttributes } from "./access.ts";
 import { guessMimeType, passwordToken } from "./checksum.ts";
 import { encodeCommand } from "./encoding.ts";
+import { normalizeId64Input } from "./protocol.ts";
 import { WiredError, outcomeUnknownPayload, serializeError, toErrorMessage } from "./errors.ts";
 import type { LocalSandbox } from "./local-files.ts";
 import { emptyPrivileges, encodePrivileges, mergePrivileges, type Privileges } from "./privileges.ts";
@@ -270,7 +271,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     {
       title: "Wired events",
       description:
-        "Read normalized asynchronous events (chat, action, private_message, user_joined, user_left, user_changed, kicked, banned, broadcast, news_posted, private_chat_invited, private_chat_declined, user_image, topic_changed, privileges_changed, server_info, server_error, connection). Long-polls up to wait_ms when no event is buffered. If since is omitted, continues after the last delivered cursor. Returns next_cursor/latest_cursor and reports gaps when the buffer wrapped.",
+        "Read normalized asynchronous events (chat, action, private_message, reaction, application, picture_result, user_joined, user_left, user_changed, kicked, banned, broadcast, news_posted, private_chat_invited, private_chat_declined, user_image, topic_changed, privileges_changed, server_info, server_error, connection). Long-polls up to wait_ms when no event is buffered. If since is omitted, continues after the last delivered cursor. Returns next_cursor/latest_cursor and reports gaps when the buffer wrapped.",
       inputSchema: {
         since: z.number().int().min(0).optional().describe("Return events with seq > since; defaults to last delivered cursor"),
         wait_ms: z.number().int().min(0).max(60000).optional().describe("Long-poll wait in milliseconds when no events are available (max 60000)"),
@@ -419,12 +420,14 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     {
       title: "Send chat message",
       description:
-        "Send a chat message or action (ME) to a chat you are in. On Wired 1.2 sessions style adds formatted text ranges; Wired 2.1 without a higher lines parameter accepts one line (line breaks get 542), while 1.1 servers split multi-line messages. Success means the server accepted the command; the echoed message arrives as a `chat`/`action` event. Requires WIRED_ALLOW_WRITE=1.",
+        "Send a chat message or action (ME) to a chat you are in. Wired 1.2 supports style ranges, multiline text when the server grants lines > 1, reply (change 2), and pictures (SAY; picture_ids from wired_pictures upload). Message may be empty only with pictures. Success means the server accepted the command; the echoed message arrives as a `chat`/`action` event. Requires WIRED_ALLOW_WRITE=1.",
       inputSchema: {
         chat_id: z.number().int().positive().describe("Chat id (public chat is 1)"),
-        message: z.string().min(1).describe("Message text"),
+        message: z.string().describe("Message text (may be empty when picture_ids are supplied)"),
         kind: z.enum(["say", "me"]).optional().describe("say (default) or me (action)"),
         style: z.string().optional().describe("Wired 1.2 formatted-text style attribute, e.g. bold:0,4 link:5,12:https://example.org"),
+        reply: z.union([z.string().min(1), z.number().int().positive()]).optional().describe("Entry id64 to answer (change 2)"),
+        picture_ids: z.array(z.union([z.string().min(1), z.number().int().positive()])).optional().describe("Picture ids from wired_pictures upload (SAY only)"),
       },
     },
     async (args, extra) =>
@@ -432,10 +435,25 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
         requirePermission(client, "write", "wired_send");
         await ensureReady(client, extra as ExtraLike);
         const kind = args.kind ?? "say";
-        const message = prepareText(client, args.message, "message");
+        const pictureIds = (args.picture_ids ?? []).map((id) => normalizeId64Input(id, "picture_id"));
+        if (pictureIds.length > 0 && kind === "me") {
+          throw new WiredError("INVALID_ARGUMENT", "ME actions cannot carry pictures");
+        }
+        const message = prepareText(client, args.message, "message", { allowEmpty: pictureIds.length > 0 });
         const attrs = styleAttributes(client, message, args.style);
-        const lines = message.split(/[\r\n]/).filter((line) => line.length > 0);
-        if (lines.length === 0) throw new WiredError("INVALID_ARGUMENT", "Message has no non-empty lines");
+        if (args.reply !== undefined) {
+          if (!client.hasCapabilityVersion("change", 2)) {
+            throw new WiredError("CAPABILITY_UNAVAILABLE", "Reply needs Wired 1.2 change capability version 2");
+          }
+          attrs.push(["reply", normalizeId64Input(args.reply, "reply")]);
+        }
+        if (pictureIds.length > 0) {
+          if (!client.hasCapability("pictures")) {
+            throw new WiredError("CAPABILITY_UNAVAILABLE", "Pictures need Wired 1.2 pictures capability");
+          }
+          attrs.push(["pictures", pictureIds.join("\x1d")]);
+        }
+        const lines = message === "" ? 0 : message.split("\n").length;
         const chat = client.chats.get(args.chat_id);
         if (!chat || client.selfUid === undefined || !chat.members.has(client.selfUid)) {
           throw new WiredError("NOT_IN_CHAT", `You are not a member of chat ${args.chat_id}; join it first`);
@@ -445,7 +463,9 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
           accepted: true,
           chat_id: args.chat_id,
           kind,
-          lines: lines.length,
+          lines,
+          ...(pictureIds.length > 0 ? { picture_ids: pictureIds } : {}),
+          ...(args.reply !== undefined ? { reply: normalizeId64Input(args.reply, "reply") } : {}),
           ...(sent.id !== undefined ? { id: sent.id } : {}),
         });
       }),
@@ -455,20 +475,33 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     "wired_dm",
     {
       title: "Send private message",
-      description: "Send a private message (MSG) to a connected user. On Wired 1.2 style adds formatting. Requires WIRED_ALLOW_WRITE=1.",
+      description: "Send a private message (MSG) to a connected user. Wired 1.2 supports style, multiline text and pictures (picture_ids from wired_pictures upload). Message may be empty only with pictures. Requires WIRED_ALLOW_WRITE=1.",
       inputSchema: {
         user_id: z.number().int().positive().describe("Recipient user id"),
-        message: z.string().min(1).describe("Message text"),
+        message: z.string().describe("Message text (may be empty when picture_ids are supplied)"),
         style: z.string().optional().describe("Wired 1.2 style attribute"),
+        picture_ids: z.array(z.union([z.string().min(1), z.number().int().positive()])).optional().describe("Picture ids from wired_pictures upload"),
       },
     },
     async (args, extra) =>
       runTool(async () => {
         requirePermission(client, "write", "wired_dm");
         await ensureReady(client, extra as ExtraLike);
-        const message = prepareText(client, args.message, "message");
-        await client.sendPrivate(args.user_id, message, styleAttributes(client, message, args.style));
-        return jsonResult({ accepted: true, user_id: args.user_id });
+        const pictureIds = (args.picture_ids ?? []).map((id) => normalizeId64Input(id, "picture_id"));
+        const message = prepareText(client, args.message, "message", { allowEmpty: pictureIds.length > 0 });
+        const attrs = styleAttributes(client, message, args.style);
+        if (pictureIds.length > 0) {
+          if (!client.hasCapability("pictures")) {
+            throw new WiredError("CAPABILITY_UNAVAILABLE", "Pictures need Wired 1.2 pictures capability");
+          }
+          attrs.push(["pictures", pictureIds.join("\x1d")]);
+        }
+        await client.sendPrivate(args.user_id, message, attrs);
+        return jsonResult({
+          accepted: true,
+          user_id: args.user_id,
+          ...(pictureIds.length > 0 ? { picture_ids: pictureIds } : {}),
+        });
       }),
   );
 
