@@ -272,7 +272,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     {
       title: "Wired events",
       description:
-        "Read normalized asynchronous events (chat, action, private_message, reaction, application, picture_result, user_joined, user_left, user_changed, kicked, banned, broadcast, news_posted, private_chat_invited, private_chat_declined, user_image, topic_changed, privileges_changed, server_info, server_error, connection). Long-polls up to wait_ms when no event is buffered. If since is omitted, continues after the last delivered cursor. Returns next_cursor/latest_cursor and reports gaps when the buffer wrapped.",
+        "Read normalized asynchronous events (chat, action, private_message, reaction, application, setting_changed, picture_result, user_joined, user_left, user_changed, kicked, banned, broadcast, news_posted, private_chat_invited, private_chat_declined, user_image, topic_changed, privileges_changed, server_info, server_error, connection). Long-polls up to wait_ms when no event is buffered. If since is omitted, continues after the last delivered cursor. Returns next_cursor/latest_cursor and reports gaps when the buffer wrapped.",
       inputSchema: {
         since: z.number().int().min(0).optional().describe("Return events with seq > since; defaults to last delivered cursor"),
         wait_ms: z.number().int().min(0).max(60000).optional().describe("Long-poll wait in milliseconds when no events are available (max 60000)"),
@@ -656,7 +656,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     {
       title: "Moderation and broadcast",
       description:
-        "Privileged actions. action=broadcast sends a server-wide BROADCAST message (needs broadcast privilege). action=kick kicks user_id with a reason (KICK, needs kick-users). action=ban bans user_id with a reason (BAN, needs ban-users; temporary ban). Target cannot-be-kicked users gives error 515.",
+        "Privileged actions. action=broadcast sends a server-wide BROADCAST message (needs broadcast privilege). action=kick kicks user_id with a reason (KICK, needs kick-users). action=ban bans user_id's address with a reason (BAN, needs ban-users; one address or IPv6 /64 can hit other users). Target cannot-be-kicked gives error 515. With monitor capability the result reports banned=true/false; banned=false means the target shared your address, so nobody was banned and only that session was disconnected.",
       inputSchema: {
         action: z.enum(["broadcast", "kick", "ban"]).describe("Moderation action"),
         message: z.string().min(1).describe("Broadcast text or kick/ban reason"),
@@ -674,8 +674,20 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
           return jsonResult({ accepted: true, action: "broadcast" });
         }
         const userId = needInt(args.user_id, "user_id", args.action);
-        await client.fence(args.action === "kick" ? "KICK" : "BAN", [String(userId), message]);
-        return jsonResult({ accepted: true, action: args.action, user_id: userId });
+        if (args.action === "ban") {
+          const result = await client.ban(userId, message);
+          return jsonResult({
+            accepted: true,
+            action: "ban",
+            user_id: userId,
+            ...(result.banned !== undefined ? { banned: result.banned } : {}),
+            ...(result.banned === false
+              ? { note: "Nobody was banned: the target shares your address (or IPv6 /64), so only that session was disconnected." }
+              : {}),
+          });
+        }
+        await client.fence("KICK", [String(userId), message]);
+        return jsonResult({ accepted: true, action: "kick", user_id: userId });
       }),
   );
 

@@ -8,22 +8,28 @@ import type {
   AccessGrant,
   AgreementParameters,
   ApplicationInfo,
+  BanInfo,
   BoardInfo,
   ConnectInfo,
   EntryInfo,
   InvitationCodeInfo,
   MarkerInfo,
+  MonitorTransfer,
+  MonitorUser,
   NewFileInfo,
   PictureInfo,
   PictureReady,
   ProfileInfo,
   ProfileLink,
   ReactionSummary,
+  ServerEventInfo,
+  SettingInfo,
   StoredPageInfo,
   WireAgreement,
 } from "./types.ts";
 import { parseStyleRanges } from "./style.ts";
 import { WiredError } from "./errors.ts";
+import { numField } from "./encoding.ts";
 
 /** Capabilities implemented by this client for Wired 2.1 (RFC 4, appendix A.4). */
 export const OFFERED_CAPABILITIES: Readonly<Record<string, number>> = {
@@ -38,6 +44,9 @@ export const OFFERED_CAPABILITIES: Readonly<Record<string, number>> = {
   profile: 1,
   files: 1,
   pictures: 1,
+  settings: 1,
+  monitor: 1,
+  events: 1,
 };
 
 export const EXTENSION_OFFER = `x1 draft=1 ${Object.entries(OFFERED_CAPABILITIES)
@@ -499,6 +508,90 @@ export function parseInvitationCode(args: string[]): InvitationCodeInfo | undefi
   if (attributes.values.note !== undefined) code.note = attributes.values.note;
   if (attributes.values.code !== undefined) code.code = attributes.values.code;
   return code;
+}
+
+export function parseSetting(args: string[]): SettingInfo | undefined {
+  const name = args[0];
+  if (!name) return undefined;
+  const value = args[1] ?? "";
+  const attributes = parseAttributes(args, 2);
+  const setting: SettingInfo = { name, value };
+  if (attributes.values.default !== undefined) setting.default = attributes.values.default;
+  const fixed = attrBoolean(attributes, "fixed");
+  if (fixed !== undefined) setting.fixed = fixed;
+  return setting;
+}
+
+export function parseMonitorUser(args: string[]): MonitorUser | undefined {
+  const uid = numField(args[0], -1);
+  if (!Number.isFinite(uid) || uid < 0) return undefined;
+  if (args.length >= 4) {
+    return {
+      uid,
+      login_time: args[1] ?? "",
+      active: args[2] ?? "",
+      version: args[3] ?? "",
+      transfers: [],
+    };
+  }
+  return {
+    uid,
+    login_time: "",
+    active: args[1] ?? "",
+    version: args[2] ?? "",
+    transfers: [],
+  };
+}
+
+export function parseMonitorTransfer(args: string[]): MonitorTransfer | undefined {
+  const uid = numField(args[0], -1);
+  if (!Number.isFinite(uid) || uid < 0) return undefined;
+  const upload = args[1] === "1" || args[1]?.toLowerCase() === "true";
+  const path = args[2] ?? "";
+  const size = Number(args[3] ?? "0");
+  const attributes = parseAttributes(args, 4);
+  const transfer: MonitorTransfer = {
+    uid,
+    upload,
+    path,
+    size: Number.isFinite(size) ? size : 0,
+    state: attributes.values.state ?? "",
+  };
+  const position = attrNumber(attributes, "position");
+  if (position !== undefined) transfer.position = position;
+  const transferred = attrNumber(attributes, "transferred");
+  if (transferred !== undefined) transfer.transferred = transferred;
+  const speed = attrNumber(attributes, "speed");
+  if (speed !== undefined) transfer.speed = speed;
+  return transfer;
+}
+
+export function parseBan(args: string[]): BanInfo | undefined {
+  const id = args[0];
+  if (!id || !/^[1-9]\d{0,18}$/.test(id)) return undefined;
+  const attributes = parseAttributes(args, 3);
+  const ban: BanInfo = { id, time: args[1] ?? "", until: args[2] ?? "" };
+  if (attributes.values.user !== undefined) ban.user = attributes.values.user;
+  if (attributes.values["user-nick"] !== undefined) ban.user_nick = attributes.values["user-nick"];
+  const member = attrBoolean(attributes, "member");
+  if (member !== undefined) ban.member = member;
+  if (attributes.values.nick !== undefined) ban.nick = attributes.values.nick;
+  if (attributes.values.login !== undefined) ban.login = attributes.values.login;
+  if (attributes.values.reason !== undefined) ban.reason = attributes.values.reason;
+  if (attributes.values.ip !== undefined) ban.ip = attributes.values.ip;
+  return ban;
+}
+
+export function parseServerEvent(args: string[]): ServerEventInfo | undefined {
+  const id = args[0];
+  if (!id || !/^(0|[1-9]\d{0,18})$/.test(id)) return undefined;
+  const attributes = parseAttributes(args, 3);
+  return {
+    id,
+    time: args[1] ?? "",
+    event: args[2] ?? "",
+    attributes: { ...attributes.values },
+  };
 }
 
 export function parseStoredPage(args: string[]): StoredPageInfo | undefined {

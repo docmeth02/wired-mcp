@@ -21,6 +21,8 @@ export const RIGHT_NAMES = [
   "read-connects",
   "send-pictures",
   "hide-activity",
+  "change-settings",
+  "read-events",
 ] as const;
 
 export type RightName = (typeof RIGHT_NAMES)[number];

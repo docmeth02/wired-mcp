@@ -37,11 +37,16 @@ import {
   parseConversationAdvance,
   parseApplication,
   parseConnect,
+  parseBan,
   parseEntryMessage,
   parseEntryRemoved,
   parseInvitationCode,
   parseMarker,
+  parseMonitorTransfer,
+  parseMonitorUser,
   parseNewFile,
+  parseServerEvent,
+  parseSetting,
   parsePictureReady,
   parsePictureReceived,
   parsePicturesAttribute,
@@ -75,10 +80,17 @@ import type {
   BoardInfo,
   BoardWriteResult,
   EntriesResult,
+  BanInfo,
   EntryInfo,
   InvitationCodeInfo,
   MarkerInfo,
+  MonitorSnapshot,
+  MonitorUser,
   NewFilesResult,
+  ServerEventLogResult,
+  SettingInfo,
+  SettingsListResult,
+  SettingsSetResult,
   PictureInfo,
   PictureReady,
   ProfileInfo,
@@ -180,7 +192,7 @@ const OUTCOME_UNKNOWN_GUIDANCE: Readonly<Record<string, string>> = {
   LEAVE: "Call wired_status to check whether you left the chat before retrying.",
   DECLINE: "Call wired_status or wired_events to check the invitation state before retrying.",
   KICK: "Check wired_status and wired_events to see whether the user was kicked before retrying.",
-  BAN: "Check wired_events and wired_status to see whether the user was banned before retrying.",
+  BAN: "Call wired_bans action=list and wired_events to see whether the user was banned or only disconnected before retrying.",
   BROADCAST: "Check wired_events on another session/user to see whether the broadcast arrived before retrying.",
   CREATEBOARD: "Call wired_boards action=list to check whether the board exists before retrying.",
   EDITBOARD: "Call wired_boards action=list to check the board state before retrying.",
@@ -208,6 +220,8 @@ const OUTCOME_UNKNOWN_GUIDANCE: Readonly<Record<string, string>> = {
   STATUS: "Call wired_status to check your current status before retrying.",
   ICON: "Call wired_status to check your current icon before retrying.",
   PUT: "Call wired_stat on the remote path to check whether the upload is present before retrying.",
+  SETSETTINGS: "Call wired_settings action=list and wired_event_log group=settings to see whether the settings changed before retrying.",
+  LIFTBAN: "Call wired_bans action=list to check whether the ban is gone before retrying.",
 };
 
 const CONNECTION_AMBIGUITY_CODES = ["CONNECTION_ERROR", "CONNECTION_LOST", "NOT_CONNECTED", "COMMAND_TIMEOUT"];
@@ -1520,6 +1534,11 @@ export class WiredClient {
         if (application) this.appendEvent("application", { application }, 641);
         return;
       }
+      case 651: {
+        const setting = parseSetting(args);
+        if (setting) this.appendEvent("setting_changed", { setting }, 651);
+        return;
+      }
       case 360: {
         const board = parseBoardMessage(args);
         if (board) this.appendEvent("board", { board }, 360);
@@ -2455,6 +2474,171 @@ export class WiredClient {
       Math.max(this.config.commandTimeoutMs, 120000),
     );
     return { files, more: attrBoolean(result.attributes, "more") === true };
+  }
+
+  async settings(): Promise<SettingsListResult> {
+    this.requireCapability("settings");
+    const settings: SettingInfo[] = [];
+    const result = await this.runTagged<unknown>("SETTINGS", [], undefined, (msg) => {
+      if (msg.id === 650) {
+        const parsed = parseSetting(msg.args);
+        if (parsed) settings.push(parsed);
+        return true;
+      }
+      return false;
+    });
+    const file = result.attributes.values.file;
+    return { settings, ...(file !== undefined ? { file } : {}) };
+  }
+
+  async setSettings(changes: Record<string, string>): Promise<SettingsSetResult> {
+    this.requireCapability("settings");
+    const entries = Object.entries(changes);
+    if (entries.length === 0) throw new WiredError("INVALID_ARGUMENT", "Provide at least one setting to change");
+    const attributes: OutgoingAttribute[] = entries.map(([name, value]) => [name, value]);
+    const changed: SettingInfo[] = [];
+    const result = await this.runTagged<unknown>("SETSETTINGS", [], attributes, (msg) => {
+      if (msg.id === 651) {
+        const parsed = parseSetting(msg.args);
+        if (parsed) changed.push(parsed);
+        return true;
+      }
+      return false;
+    });
+    const file = result.attributes.values.file;
+    return { changed, ...(file !== undefined ? { file } : {}) };
+  }
+
+  async monitor(): Promise<MonitorSnapshot> {
+    this.requireCapability("monitor");
+    const users: MonitorUser[] = [];
+    const byId = new Map<number, MonitorUser>();
+    const result = await this.runTagged<unknown>("MONITOR", [], undefined, (msg) => {
+      if (msg.id === 660) {
+        const parsed = parseMonitorUser(msg.args);
+        if (parsed) {
+          users.push(parsed);
+          byId.set(parsed.uid, parsed);
+        }
+        return true;
+      }
+      if (msg.id === 661) {
+        const parsed = parseMonitorTransfer(msg.args);
+        if (parsed) {
+          let owner = byId.get(parsed.uid);
+          if (!owner) {
+            owner = { uid: parsed.uid, login_time: "", active: "", version: "", transfers: [] };
+            byId.set(parsed.uid, owner);
+            users.push(owner);
+          }
+          owner.transfers.push(parsed);
+        }
+        return true;
+      }
+      return false;
+    });
+    const attributes = result.attributes;
+    const numberAttr = (key: string): number | undefined => {
+      const value = attributes.values[key];
+      if (value === undefined || !/^\d+$/.test(value)) return undefined;
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? parsed : undefined;
+    };
+    const since = attributes.values.since;
+    const logins = numberAttr("logins");
+    const downloads = numberAttr("downloads");
+    const uploads = numberAttr("uploads");
+    const sent = numberAttr("sent");
+    const received = numberAttr("received");
+    return {
+      users,
+      ...(since !== undefined ? { since } : {}),
+      ...(logins !== undefined ? { logins } : {}),
+      ...(downloads !== undefined ? { downloads } : {}),
+      ...(uploads !== undefined ? { uploads } : {}),
+      ...(sent !== undefined ? { sent } : {}),
+      ...(received !== undefined ? { received } : {}),
+    };
+  }
+
+  async bans(): Promise<BanInfo[]> {
+    this.requireCapability("monitor");
+    const bans: BanInfo[] = [];
+    await this.runTagged<unknown>("BANS", [], undefined, (msg) => {
+      if (msg.id === 662) {
+        const parsed = parseBan(msg.args);
+        if (parsed) bans.push(parsed);
+        return true;
+      }
+      return false;
+    });
+    return bans;
+  }
+
+  async liftBan(idInput: string | number): Promise<void> {
+    this.requireCapability("monitor");
+    const id = normalizeId64Input(idInput, "ban_id");
+    await this.runTagged<unknown>("LIFTBAN", [id]);
+  }
+
+  async ban(userId: number, reason: string): Promise<{ banned?: boolean }> {
+    if (!this.isExtended) {
+      await this.fence("BAN", [String(Math.trunc(userId)), reason]);
+      return {};
+    }
+    const result = await this.runTagged<unknown>("BAN", [String(Math.trunc(userId)), reason]);
+    const banned = attrBoolean(result.attributes, "banned");
+    return banned !== undefined ? { banned } : {};
+  }
+
+  async serverEventLog(options?: {
+    after?: string;
+    before?: string;
+    limit?: number;
+    group?: string;
+    login?: string;
+    search?: string;
+  }): Promise<ServerEventLogResult> {
+    this.requireCapability("events");
+    const attributes: OutgoingAttribute[] = [];
+    if (options?.after !== undefined) {
+      if (!/^(0|[1-9]\d{0,18})$/.test(options.after)) {
+        throw new WiredError("INVALID_ARGUMENT", "after must be an event id or 0");
+      }
+      attributes.push(["after", options.after]);
+    }
+    if (options?.before !== undefined) {
+      if (!/^[1-9]\d{0,18}$/.test(options.before)) {
+        throw new WiredError("INVALID_ARGUMENT", "before must be an event id");
+      }
+      attributes.push(["before", options.before]);
+    }
+    if (options?.limit !== undefined) {
+      if (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 200) {
+        throw new WiredError("INVALID_ARGUMENT", "limit must be between 1 and 200");
+      }
+      attributes.push(["limit", String(options.limit)]);
+    }
+    if (options?.group !== undefined) attributes.push(["group", options.group]);
+    if (options?.login !== undefined) attributes.push(["login", options.login]);
+    if (options?.search !== undefined) attributes.push(["search", options.search]);
+    const events: ServerEventLogResult["events"] = [];
+    const result = await this.runTagged<unknown>(
+      "EVENTS",
+      [],
+      attributes.length > 0 ? attributes : undefined,
+      (msg) => {
+        if (msg.id === 670) {
+          const parsed = parseServerEvent(msg.args);
+          if (parsed) events.push(parsed);
+          return true;
+        }
+        return false;
+      },
+    );
+    const more = attrBoolean(result.attributes, "more") === true;
+    const kept = attrNumber(result.attributes, "kept");
+    return { events, more, ...(kept !== undefined ? { kept } : {}) };
   }
 
   async listApplications(): Promise<ApplicationInfo[]> {

@@ -310,6 +310,78 @@ export interface RegistrationResult {
   waiting?: boolean;
 }
 
+export interface SettingInfo {
+  name: string;
+  value: string;
+  default?: string;
+  fixed?: boolean;
+}
+
+export interface SettingsListResult {
+  settings: SettingInfo[];
+  file?: string;
+}
+
+export interface SettingsSetResult {
+  changed: SettingInfo[];
+  file?: string;
+}
+
+export interface MonitorTransfer {
+  uid: number;
+  upload: boolean;
+  path: string;
+  size: number;
+  state: string;
+  position?: number;
+  transferred?: number;
+  speed?: number;
+}
+
+export interface MonitorUser {
+  uid: number;
+  login_time: string;
+  active: string;
+  version: string;
+  transfers: MonitorTransfer[];
+}
+
+export interface MonitorSnapshot {
+  users: MonitorUser[];
+  since?: string;
+  logins?: number;
+  downloads?: number;
+  uploads?: number;
+  sent?: number;
+  received?: number;
+}
+
+export interface BanInfo {
+  id: string;
+  time: string;
+  until: string;
+  user?: string;
+  user_nick?: string;
+  member?: boolean;
+  nick?: string;
+  login?: string;
+  reason?: string;
+  ip?: string;
+}
+
+export interface ServerEventInfo {
+  id: string;
+  time: string;
+  event: string;
+  attributes: Record<string, string>;
+}
+
+export interface ServerEventLogResult {
+  events: ServerEventInfo[];
+  more: boolean;
+  kept?: number;
+}
+
 export interface HubEvent {
   seq: number;
   at: string;
