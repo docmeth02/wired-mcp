@@ -47,6 +47,10 @@ export function guessMimeType(data: Buffer): string {
   if (data.length >= 12 && data.subarray(0, 4).toString("ascii") === "RIFF" && data.subarray(8, 12).toString("ascii") === "WEBP") {
     return "image/webp";
   }
+  if (data.length >= 12 && data.subarray(4, 8).toString("ascii") === "ftyp") {
+    const brand = data.subarray(8, 12).toString("ascii").toLowerCase();
+    if (["heic", "heix", "hevc", "hevx", "mif1", "msf1"].includes(brand)) return "image/heic";
+  }
   if (data.length >= 4 && data.subarray(0, 4).toString("ascii") === "icns") return "image/icns";
   return "application/octet-stream";
 }

@@ -16,7 +16,8 @@
     "test:e2e12": "bun run scripts/e2e12.ts",
     "test:e2e12-boards": "bun run scripts/e2e12-boards.ts",
     "test:e2e12-faults": "bun run scripts/e2e12-faults.ts",
-    "test:e2e12-build6": "bun run scripts/e2e12-build6.ts"
+    "test:e2e12-build6": "bun run scripts/e2e12-build6.ts",
+    "test:e2e12-build8": "bun run scripts/e2e12-build8.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

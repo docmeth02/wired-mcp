@@ -253,7 +253,7 @@ try {
   check(pictureEvent.pictures?.some((picture: any) => picture.id === pictureId), "300 picture metadata missing");
   const pictureEntries = await member.call<any>("wired_entries", { action: "list", conversation: "c1", limit: 200 });
   const pictureEntry = pictureEntries.entries.find((entry: any) => entry.id === pictureEntryId);
-  check(pictureEntry?.pictures?.some((picture: any) => picture.id === pictureId && picture.type === "png" && picture.width === 1 && picture.height === 1), "350 picture metadata missing");
+  check(pictureEntry?.pictures?.some((picture: any) => picture.id === pictureId && picture.type === "png" && picture.width === 1 && picture.height === 1 && picture.name === "Picture.png"), "350 picture metadata/neutral name missing");
   const pictureDownload = await admin.call<any>("wired_pictures", { action: "download", picture_id: pictureId, dest: "downloaded.png" });
   check(pictureDownload.image_included === true && pictureDownload.size === pngBytes.length, "picture download metadata mismatch");
   const downloadedBytes = await readFile(path.join(adminRoot, "downloaded.png"));

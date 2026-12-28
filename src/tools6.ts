@@ -8,6 +8,7 @@ import type { WiredClient } from "./client.ts";
 import type { OutgoingAttribute } from "./encoding.ts";
 import { outcomeUnknownPayload, serializeError, WiredError } from "./errors.ts";
 import type { LocalSandbox } from "./local-files.ts";
+import { neutralPictureName } from "./pictures.ts";
 import { normalizeId64Input } from "./protocol.ts";
 import { isValidLinkAddress } from "./style.ts";
 
@@ -252,11 +253,11 @@ export function registerProtocol6Tools(server: McpServer, client: WiredClient, s
     {
       title: "Wired 1.2 pictures",
       description:
-        "Upload or download Wired 1.2 pictures (pictures capability). action=upload reads a local file inside the configured local root, ATTACHes it, transfers and waits for the 404 result, then returns picture_id for wired_send/wired_dm/wired_board_write (use it once within 10 minutes); needs WIRED_ALLOW_WRITE=1. action=download fetches a picture, saves it under the local root and returns image content when supported.",
+        "Upload or download Wired 1.2 pictures (pictures capability). action=upload reads a local file inside the configured local root, ATTACHes it, transfers and waits for the 404 result, then returns picture_id for wired_send/wired_dm/wired_board_write (use it once within 10 minutes); needs WIRED_ALLOW_WRITE=1. By default upload uses a neutral content-based name such as Picture.jpg; override name only deliberately. action=download fetches a picture, saves it under the local root and returns image content when supported.",
       inputSchema: {
         action: z.enum(["upload", "download"]).describe("Picture operation"),
         local_path: z.string().optional().describe("Local file path inside local root for upload"),
-        name: z.string().optional().describe("Upload name (defaults to local basename; cleaned by server)"),
+        name: z.string().optional().describe("Upload name; default is neutral Picture.<ext> from detected content"),
         picture_id: idInput.optional().describe("Picture id64 for download"),
         dest: z.string().optional().describe("Local destination path inside local root for download"),
         overwrite: z.boolean().optional().describe("Replace existing local file for download (default false)"),
@@ -270,7 +271,7 @@ export function registerProtocol6Tools(server: McpServer, client: WiredClient, s
           const localPath = needString(args.local_path, "local_path", "upload");
           const file = await sandbox.existingFile(localPath);
           const bytes = await readFile(file.realPath);
-          const name = args.name ?? file.realPath.split(/[\\/]/).pop() ?? "picture";
+          const name = args.name ?? neutralPictureName(bytes);
           const result = await client.attachPicture(name, bytes, extra?.signal);
           return jsonResult({ accepted: true, picture_id: result.picture, ...result });
         }

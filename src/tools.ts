@@ -14,6 +14,7 @@ import { emptyPrivileges, encodePrivileges, mergePrivileges, type Privileges } f
 import { encodeRightsChanges } from "./rights.ts";
 import { normalizeRemotePath, remoteBasename } from "./remote-path.ts";
 import { downloadFile, uploadFile, type TransferProgress } from "./transfers.ts";
+import type { ClientInfo } from "./types.ts";
 
 type ExtraLike = {
   signal?: AbortSignal;
@@ -300,7 +301,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
     {
       title: "Wired server and user inspection",
       description:
-        "Read-only protocol queries: action=ping (round-trip PING/Pong), action=banner (server banner image, BANNER 203), action=privileges (re-fetch PRIVILEGES 602), action=info (extended client INFO 308 for user_id including active downloads/uploads).",
+        "Read-only protocol queries: action=ping (round-trip PING/Pong), action=banner (server banner image, BANNER 203), action=privileges (re-fetch PRIVILEGES 602), action=info (extended client INFO 308 for user_id including active downloads/uploads; when the account lacks get-user-info the server returns 516 and this reports available=false instead of a tool error).",
       inputSchema: {
         action: z.enum(["ping", "banner", "privileges", "info"]).describe("Query to perform"),
         user_id: z.number().int().positive().optional().describe("User id for action=info"),
@@ -329,7 +330,21 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
           );
         }
         const userId = needInt(args.user_id, "user_id", "info");
-        const info = await client.info(userId);
+        let info: ClientInfo;
+        try {
+          info = await client.info(userId);
+        } catch (error) {
+          if (error instanceof WiredError && error.serverCode === 516) {
+            return jsonResult({
+              available: false,
+              user_id: userId,
+              code: 516,
+              message: error.message,
+              note: "INFO requires get-user-info; member accounts without that privilege cannot see address or host. This is a normal service answer, not a failed query.",
+            });
+          }
+          throw error;
+        }
         const image = client.getImage(userId);
         const block = image && info.hasImage ? imageBlock(image) : undefined;
         return jsonResult(info, block ? [block] : []);
