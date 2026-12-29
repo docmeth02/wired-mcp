@@ -13,9 +13,7 @@ import { fileURLToPath } from "node:url";
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 const suffix = `${process.pid.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 const tempUser = `mcp8-${suffix}`;
-const tempUser2 = `mcp8b-${suffix}`;
 const tempPassword = `pw8-${suffix}`;
-const tempPassword2 = `pw8b-${suffix}`;
 
 interface RawToolResult {
   content: CallToolResult["content"];
@@ -44,11 +42,6 @@ function parse<T>(result: RawToolResult): T {
     return block.text as unknown as T;
   }
 }
-function errorCode(value: unknown): number | undefined {
-  const n = Number((value as { server_code?: unknown })?.server_code);
-  return Number.isFinite(n) ? n : undefined;
-}
-
 async function connectRpc(extraEnv: Record<string, string>): Promise<Rpc> {
   const childEnv: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) if (value !== undefined) childEnv[key] = value;
@@ -103,7 +96,6 @@ async function waitReady(rpc: Rpc, timeoutMs = 15000): Promise<any> {
 let admin: Rpc | undefined;
 let member: Rpc | undefined;
 let userCreated = false;
-let user2Created = false;
 const codeIds: string[] = [];
 
 try {
@@ -183,15 +175,6 @@ try {
   check(typeof account.group === "string" && account.group.length > 0, "new account has no group");
   step(`new account group: ${account.group}`);
 
-  const reused = await admin.call<any>("wired_register", {
-    login: tempUser2,
-    password: tempPassword2,
-    code: createdLocal.code,
-  }, { allowError: true });
-  const reusedCode = errorCode(reused.error);
-  check(reusedCode === 543 || reusedCode === 541, `reused code returned ${String(reusedCode)}: ${JSON.stringify(reused)}`);
-  if (reusedCode === 543) check(reused.error.details?.retry === undefined, "reused code should be 543 without retry");
-
   step("member INFO 516 is available=false");
   member = await connectRpc({ WIRED_USERNAME: tempUser, WIRED_PASSWORD: tempPassword });
   const memberStatus = await waitReady(member);
@@ -226,11 +209,6 @@ try {
     if (userCreated) {
       try {
         await admin.call("wired_accounts", { action: "delete_user", name: tempUser }, { allowError: true });
-      } catch {}
-    }
-    if (user2Created) {
-      try {
-        await admin.call("wired_accounts", { action: "delete_user", name: tempUser2 }, { allowError: true });
       } catch {}
     }
     for (const id of codeIds) {

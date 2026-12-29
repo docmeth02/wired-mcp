@@ -190,7 +190,7 @@ try {
   check(account.rights.effective.includes("style-text"), "derived right did not restore effective style-text");
   check(account.rights.effective.includes("answer-pages"), "temp account lacks answer-pages right");
 
-  step("codes/pages/password/register");
+  step("codes/pages/register");
   const registerMode = status.protocol.parameters.register;
   if (registerMode === "off") {
     const refusedCreate = await rpc.call<any>("wired_codes", { action: "create", note: `note-${suffix}` }, { allowError: true });
@@ -208,9 +208,6 @@ try {
     const codesAfter = await rpc.call<any>("wired_codes", { action: "list" });
     check(!codesAfter.codes.some((code: any) => code.id === createdCode.id), "code still listed after delete");
   }
-
-  const wrongPassword = await rpc.call<any>("wired_password", { old_password: `wrong-${suffix}`, new_password: `new-${suffix}` }, { allowError: true });
-  check(Number(wrongPassword.error?.server_code) === 510 || Number(wrongPassword.error?.server_code) === 541, "wrong old password was not refused");
 
   const pages = await rpc.call<any>("wired_pages", { action: "list" });
   check(Array.isArray(pages.pages), "PAGES invalid");

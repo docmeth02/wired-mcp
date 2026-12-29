@@ -108,7 +108,6 @@ async function expectServerError(rpc: Rpc, name: string, args: Record<string, un
 
 let admin: Rpc | undefined;
 let member: Rpc | undefined;
-let failedLogin: Rpc | undefined;
 let userCreated = false;
 let originalBanTime: string | undefined;
 let banTimeChanged = false;
@@ -200,18 +199,6 @@ try {
   const liftUnknown = await admin.raw("wired_bans", { action: "lift", ban_id: "999999999" });
   check(liftUnknown.isError === true && errorCode(parse<any>(liftUnknown)?.error) === 540, "LIFTBAN unknown id did not return 540");
 
-  step("failed login appears in EVENTS logins");
-  for (let attempt = 0; attempt < 2; attempt++) {
-    failedLogin = await connectRpc({ WIRED_USERNAME: tempUser, WIRED_PASSWORD: `wrong-${tempPassword}` });
-    await waitForState(failedLogin, (s) => s.connection?.state === "auth_failed", "auth failure", 6000);
-    await failedLogin.close();
-    failedLogin = undefined;
-  }
-  const loginLog = await admin.call<any>("wired_event_log", { group: "logins", limit: 1 });
-  const loginEvent = loginLog.events[0];
-  check(loginEvent?.event === "login-failed", `latest login event is ${JSON.stringify(loginEvent)}`);
-  check(Number(loginEvent.attributes?.count) >= 2, `login-failed count too low: ${JSON.stringify(loginEvent)}`);
-
   step("cleanup");
   await admin.call("wired_accounts", { action: "delete_user", name: tempUser });
   userCreated = false;
@@ -221,7 +208,6 @@ try {
   process.exitCode = 1;
 } finally {
   if (member) await member.close();
-  if (failedLogin) await failedLogin.close();
   if (admin) {
     if (banTimeChanged && originalBanTime !== undefined) {
       try {

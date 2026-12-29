@@ -190,12 +190,12 @@ async function prepareServerDir(): Promise<{ dir: string; config: string; log: s
   return { dir, config: path.join(dir, "etc", "wired.conf"), log: path.join(dir, "wired.log") };
 }
 
-async function configureServer(configPath: string, port: number): Promise<void> {
+async function configureServer(configPath: string, port: number, newAccounts = "approval"): Promise<void> {
   let config = await readFile(configPath, "utf8");
   config = config.replace(/^port\s*=.*$/m, `port = ${port}`);
   config = config.replace(/^address\s*=.*$/m, "");
   config = config.replace(/^zeroconf\s*=.*$/m, "zeroconf = no");
-  config = config.replace(/^new accounts\s*=.*$/m, "new accounts = approval");
+  config = config.replace(/^new accounts\s*=.*$/m, `new accounts = ${newAccounts}`);
   config = config.replace(/^port\s*=.*$/m, `address = 127.0.0.1\nport = ${port}`);
   await writeFile(configPath, config);
 }
@@ -301,10 +301,14 @@ let accessBoardId: string | undefined;
 let applicationLogin: string | undefined;
 let applicationCreated = false;
 let pendingApprovalRpc: Rpc | undefined;
+let reuseLogin: string | undefined;
+let reuseCodeId: string | undefined;
+let reuseCodeCreated = false;
+let reuseUserCreated = false;
 const roots: string[] = [];
 
-async function startIsolatedServer(): Promise<void> {
-  await configureServer(serverConfig!, serverPort);
+async function startIsolatedServer(newAccounts = "approval"): Promise<void> {
+  await configureServer(serverConfig!, serverPort, newAccounts);
   serverProc = startServer(serverDir!, serverConfig!, serverLog!);
   await waitPort(serverPort);
 }
@@ -365,6 +369,32 @@ try {
   check(effective.includes("read-boards"), "low-rights user lacks read-boards");
   check(!effective.includes("start-topics") && !effective.includes("write-replies"), "low-rights user has write rights");
   check(!effective.includes("manage-boards") && !effective.includes("moderate"), "low-rights user has moderation rights");
+
+  step("wrong password and failed-login event log");
+  const wrongPassword = await admin.call<any>(
+    "wired_password",
+    { old_password: `wrong-${suffix}`, new_password: `new-${suffix}` },
+    { allowError: true },
+  );
+  check(
+    serverErrorCode(wrongPassword) === 510 || serverErrorCode(wrongPassword) === 541,
+    `wrong old password was not refused: ${JSON.stringify(wrongPassword)}`,
+  );
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const bad = await connectRpc({
+      ...baseEnv,
+      WIRED_LOCAL_ROOT: roots[roots.length - 1],
+      WIRED_USERNAME: lowLogin,
+      WIRED_PASSWORD: `wrong-${lowPassword}`,
+    });
+    const badStatus = await bad.call<any>("wired_status", {});
+    check(badStatus.connection?.state === "auth_failed", "wrong password login was not left unauthenticated");
+    await bad.close();
+  }
+  const loginLog = await admin.call<any>("wired_event_log", { group: "logins", limit: 1 });
+  const loginEvent = loginLog.events[0];
+  check(loginEvent?.event === "login-failed", `latest login event is ${JSON.stringify(loginEvent)}`);
+  check(Number(loginEvent.attributes?.count) >= 2, `login-failed count too low: ${JSON.stringify(loginEvent)}`);
 
   const board = await admin.call<any>("wired_boards", {
     action: "create",
@@ -534,6 +564,31 @@ try {
   check(approvedStatus.self?.login === applicationLogin, "approved application could not log in");
   await approvedRpc.close();
 
+  step("invitation code reuse");
+  await stopServer(serverProc);
+  serverProc = undefined;
+  await startIsolatedServer("invite");
+  await waitReady(admin, 25000);
+  const reuseCode = await admin.call<any>("wired_codes", { action: "create", note: `reuse-${suffix}` });
+  reuseCodeId = reuseCode.id;
+  reuseCodeCreated = true;
+  reuseLogin = `mcpreuse-${suffix}`;
+  const reg = await admin.call<any>("wired_register", {
+    login: reuseLogin,
+    password: `pw-reuse-${suffix}`,
+    code: reuseCode.code,
+  });
+  check(reg.registered === true, `invite registration failed: ${JSON.stringify(reg)}`);
+  reuseUserCreated = true;
+  const reused = await admin.call<any>(
+    "wired_register",
+    { login: `mcpreuse2-${suffix}`, password: `pw-reuse2-${suffix}`, code: reuseCode.code },
+    { allowError: true },
+  );
+  const reusedCode = serverErrorCode(reused);
+  check(reusedCode === 543 || reusedCode === 541, `reused code returned ${String(reusedCode)}: ${JSON.stringify(reused)}`);
+  if (reusedCode === 543) check(reused.error?.details?.retry === undefined, "reused code should be 543 without retry");
+
   step("cleanup isolated server");
   if (accessBoardId) await admin.call("wired_boards", { action: "delete", board_id: accessBoardId });
   accessBoardId = undefined;
@@ -543,6 +598,14 @@ try {
   lowCreated = false;
   if (applicationCreated && applicationLogin) await admin.call("wired_accounts", { action: "delete_user", name: applicationLogin });
   applicationCreated = false;
+  if (reuseUserCreated && reuseLogin) await admin.call("wired_accounts", { action: "delete_user", name: reuseLogin });
+  reuseUserCreated = false;
+  if (reuseCodeCreated && reuseCodeId) {
+    try {
+      await admin.call("wired_codes", { action: "delete", code_id: reuseCodeId });
+    } catch {}
+  }
+  reuseCodeCreated = false;
   process.stdout.write(`[e2e12-faults] PASS (${checks} assertions)\n`);
 } catch (error) {
   process.stderr.write(`[e2e12-faults] FAILED: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
@@ -560,6 +623,12 @@ try {
     } catch {}
     try {
       if (applicationCreated && applicationLogin) await admin.call("wired_accounts", { action: "delete_user", name: applicationLogin });
+    } catch {}
+    try {
+      if (reuseUserCreated && reuseLogin) await admin.call("wired_accounts", { action: "delete_user", name: reuseLogin });
+    } catch {}
+    try {
+      if (reuseCodeCreated && reuseCodeId) await admin.call("wired_codes", { action: "delete", code_id: reuseCodeId });
     } catch {}
     await admin.close();
   }
