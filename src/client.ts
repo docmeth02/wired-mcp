@@ -163,6 +163,8 @@ interface TaggedTransfer {
   first?: { ready?: TransferReady; queued?: number };
   ended?: { code: number; attributes: ParsedAttributes };
   waiters: Array<{ resolve: (value: { code: number; attributes: ParsedAttributes }) => void; reject: (error: Error) => void }>;
+  abandoned?: boolean;
+  abandonTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface PictureWaiter {
@@ -768,6 +770,7 @@ export class WiredClient {
     this.selfUid = undefined;
     this.nextTag = 1;
     for (const transfer of this.taggedTransfers.values()) {
+      clearTimeout(transfer.abandonTimer);
       for (const waiter of transfer.waiters) waiter.reject(error);
       transfer.waiter?.reject(error);
     }
@@ -1209,7 +1212,9 @@ export class WiredClient {
         return true;
       }
       this.transferWaiters.splice(index, 1);
-      waiter.resolve(parseTransferReady(msg.args));
+      const ready = parseTransferReady(msg.args);
+      if (waiter.cancelled) void this.releaseTransferTicket(ready.hash);
+      else waiter.resolve(ready);
       return true;
     }
     if (msg.id >= 500 && msg.id < 600) {
@@ -1226,6 +1231,16 @@ export class WiredClient {
     state: TaggedTransfer,
     attributes: ParsedAttributes,
   ): void {
+    if (state.abandoned) {
+      if (msg.id === 400) {
+        const ready = parseTransferReady(msg.args);
+        this.clearTaggedTransfer(state.tag);
+        void this.releaseTransferTicket(ready.hash);
+      } else if (msg.id === 405) {
+        this.clearTaggedTransfer(state.tag);
+      }
+      return;
+    }
     if (msg.id === 401) {
       const position = numField(msg.args[1]);
       state.first = { ...(state.first ?? {}), queued: position };
@@ -3257,6 +3272,7 @@ export class WiredClient {
         }
         const reply = await handle.promise;
         if (aborted) {
+          if (reply.ready) void this.releaseTransferTicket(reply.ready.hash);
           if (reply.waiter) reply.waiter.cancelled = true;
           return { waiter: reply.waiter, cancelled: true };
         }
@@ -3357,7 +3373,11 @@ export class WiredClient {
         // 400/401 may follow its 211; keep the waiter and let dispatch resolve it.
         return { waiter };
       } catch (error) {
-        this.taggedTransfers.delete(tag);
+        const state = this.taggedTransfers.get(tag);
+        if (state) {
+          if (error instanceof WiredError && error.serverCode !== undefined) this.clearTaggedTransfer(tag);
+          else await this.abandonTaggedTransfer(tag, state);
+        }
         waiter.reject(asWiredError(error, "TRANSFER_FAILED"));
         throw error;
       } finally {
@@ -3366,7 +3386,10 @@ export class WiredClient {
     });
 
     if (first.cancelled) {
-      if (usedTag && !this.taggedTransfers.get(usedTag)?.first?.ready) this.taggedTransfers.delete(usedTag);
+      if (usedTag) {
+        const state = this.taggedTransfers.get(usedTag);
+        if (state) await this.abandonTaggedTransfer(usedTag, state);
+      }
       throw cancelledError();
     }
     if (first.ready) return first.ready;
@@ -3374,8 +3397,69 @@ export class WiredClient {
     try {
       return await this.awaitTransferWaiter(first.waiter, signal);
     } catch (error) {
-      if (usedTag) this.taggedTransfers.delete(usedTag);
+      if (usedTag) {
+        const state = this.taggedTransfers.get(usedTag);
+        if (state) await this.abandonTaggedTransfer(usedTag, state);
+      }
       throw error;
+    }
+  }
+
+  private clearTaggedTransfer(tag: string): void {
+    const state = this.taggedTransfers.get(tag);
+    if (!state) return;
+    clearTimeout(state.abandonTimer);
+    this.taggedTransfers.delete(tag);
+  }
+
+  private async abandonTaggedTransfer(tag: string, state: TaggedTransfer): Promise<void> {
+    const ready = state.first?.ready;
+    if (ready?.hash) {
+      this.clearTaggedTransfer(tag);
+      await this.releaseTransferTicket(ready.hash);
+      return;
+    }
+    if (state.ended) {
+      this.clearTaggedTransfer(tag);
+      return;
+    }
+    if (state.abandoned) return;
+    state.abandoned = true;
+    const timer = setTimeout(() => {
+      if (this.taggedTransfers.get(tag) === state) this.clearTaggedTransfer(tag);
+    }, 15 * 60_000);
+    timer.unref?.();
+    state.abandonTimer = timer;
+  }
+
+  /** Give back a 400/401 transfer ticket we will not use so the path is released immediately. */
+  async releaseTransferTicket(hash: string, tag?: string): Promise<void> {
+    if (tag) this.clearTaggedTransfer(tag);
+    if (!hash || !this.authenticated || !this.socket || this.socket.destroyed) return;
+    let socket: TLSSocket | undefined;
+    try {
+      socket = await this.openTls(this.config.transferPort, Math.min(this.config.connectTimeoutMs, 3000));
+      await this.writeSocket(socket, encodeCommand("TRANSFER", [hash]));
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = (): void => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          socket?.destroy();
+          finish();
+        }, 250);
+        timer.unref?.();
+        socket?.once("close", finish);
+        socket?.end();
+      });
+    } catch (error) {
+      logDebug(this.config.debug, `release transfer ticket failed: ${toErrorMessage(error)}`);
+    } finally {
+      if (socket && !socket.destroyed) socket.destroy();
     }
   }
 
@@ -3400,6 +3484,7 @@ export class WiredClient {
         signal?.removeEventListener("abort", onAbort);
         const index = state.waiters.indexOf(entry);
         if (index !== -1) state.waiters.splice(index, 1);
+        if (error && state.ended) this.clearTaggedTransfer(tag);
         if (error) reject(error);
         else resolve();
       };

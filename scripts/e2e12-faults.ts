@@ -33,7 +33,7 @@ const SERVER_SOURCE =
   path.join(homedir(), "Library", "Application Support", "Wired Server Test");
 const SERVER_BIN =
   process.env.WIRED_TEST_SERVER_BIN ??
-  "/Users/mathiasmauermann/Desktop/Wired-Tests/Build 9/Wired Server Test.app/Contents/MacOS/wired";
+  "/Users/mathiasmauermann/Desktop/Wired-Tests/Build 10/Wired Classic Server Test.app/Contents/MacOS/wired";
 
 interface RawToolResult {
   content: CallToolResult["content"];

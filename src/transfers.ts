@@ -8,6 +8,7 @@ import { wiredChecksumForFile } from "./checksum.ts";
 import { WiredError, toErrorMessage } from "./errors.ts";
 import type { LocalSandbox } from "./local-files.ts";
 import { normalizeRemotePath, remoteBasename } from "./remote-path.ts";
+import type { TransferConnection } from "./types.ts";
 
 export interface TransferProgress {
   phase: "queued" | "downloading" | "uploading" | "verifying";
@@ -205,8 +206,12 @@ export async function downloadFile(
     signal,
     onQueued: (position) => progress({ phase: "queued", transferred: offset, total, position, message: `Queued at position ${position}` }),
   });
-  throwIfAborted(signal);
+  if (signal?.aborted) {
+    await client.releaseTransferTicket(ready.hash, ready.tag);
+    throw transferSignalError(signal);
+  }
   if (ready.offset !== offset) {
+    await client.releaseTransferTicket(ready.hash, ready.tag);
     throw new WiredError(
       "TRANSFER_OFFSET_MISMATCH",
       `Server started download at offset ${ready.offset}, expected ${offset}`,
@@ -214,7 +219,14 @@ export async function downloadFile(
     );
   }
 
-  const conn = await client.openTransferConnection(ready.hash, signal);
+  let conn: TransferConnection;
+  try {
+    conn = await client.openTransferConnection(ready.hash, signal);
+  } catch (error) {
+    await client.releaseTransferTicket(ready.hash, ready.tag);
+    if (signal?.aborted) throw transferSignalError(signal);
+    throw error;
+  }
   const socket = conn.socket;
   let received = 0;
   let timedOut = false;
@@ -340,13 +352,24 @@ export async function uploadFile(
     signal,
     onQueued: (position) => progress({ phase: "queued", transferred: 0, total: size, position, message: `Queued at position ${position}` }),
   });
-  throwIfAborted(signal);
+  if (signal?.aborted) {
+    await client.releaseTransferTicket(ready.hash, ready.tag);
+    throw transferSignalError(signal);
+  }
   if (!Number.isInteger(ready.offset) || ready.offset < 0 || ready.offset > size) {
+    await client.releaseTransferTicket(ready.hash, ready.tag);
     throw new WiredError("TRANSFER_OFFSET_MISMATCH", `Server returned invalid upload offset ${ready.offset} for size ${size}`);
   }
   const offset = ready.offset;
 
-  const conn = await client.openTransferConnection(ready.hash, signal);
+  let conn: TransferConnection;
+  try {
+    conn = await client.openTransferConnection(ready.hash, signal);
+  } catch (error) {
+    await client.releaseTransferTicket(ready.hash, ready.tag);
+    if (signal?.aborted) throw transferSignalError(signal);
+    throw error;
+  }
   const socket = conn.socket;
   let sent = 0;
   let lastProgress = 0;
