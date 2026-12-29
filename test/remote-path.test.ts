@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { normalizeRemotePath, remoteBasename } from "../src/remote-path.ts";
-import { WiredError } from "../src/errors.ts";
+import { WiredError, normalizeRemotePath, remoteBasename } from "@wired/client";
 
 describe("remote paths", () => {
   test("normalizes to absolute POSIX paths", () => {

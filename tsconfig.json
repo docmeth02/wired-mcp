@@ -10,5 +10,5 @@
     "types": ["node", "bun"],
     "lib": ["ESNext"]
   },
-  "include": ["src", "test", "scripts"]
+  "include": ["src", "test", "scripts", "packages/wired-client/src"]
 }

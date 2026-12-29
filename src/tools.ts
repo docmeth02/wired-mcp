@@ -2,19 +2,30 @@ import { readFile } from "node:fs/promises";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { MAX_TEXT_BYTES, PUBLIC_CHAT, FILE_TYPE_NAMES } from "./constants.ts";
-import type { WiredClient } from "./client.ts";
-import { prepareText, requirePermission, styleAttributes } from "./access.ts";
-import { guessMimeType, passwordToken } from "./checksum.ts";
-import { encodeCommand } from "./encoding.ts";
-import { normalizeId64Input } from "./protocol.ts";
-import { WiredError, outcomeUnknownPayload, serializeError, toErrorMessage } from "./errors.ts";
+import {
+  encodeCommand,
+  encodePrivileges,
+  encodeRightsChanges,
+  emptyPrivileges,
+  FILE_TYPE_NAMES,
+  guessMimeType,
+  MAX_TEXT_BYTES,
+  mergePrivileges,
+  normalizeId64Input,
+  normalizeRemotePath,
+  outcomeUnknownPayload,
+  passwordToken,
+  PUBLIC_CHAT,
+  remoteBasename,
+  serializeError,
+  toErrorMessage,
+  WiredError,
+  type ClientInfo,
+  type Privileges,
+} from "@wired/client";
+import { prepareText, requirePermission, styleAttributes, type McpClient } from "./access.ts";
 import type { LocalSandbox } from "./local-files.ts";
-import { emptyPrivileges, encodePrivileges, mergePrivileges, type Privileges } from "./privileges.ts";
-import { encodeRightsChanges } from "./rights.ts";
-import { normalizeRemotePath, remoteBasename } from "./remote-path.ts";
 import { downloadFile, uploadFile, type TransferProgress } from "./transfers.ts";
-import type { ClientInfo } from "./types.ts";
 
 type ExtraLike = {
   signal?: AbortSignal;
@@ -118,8 +129,17 @@ function validateRemoteFilePath(dest: string | undefined, remotePath: string): s
   return remoteBasename(remotePath);
 }
 
-async function ensureReady(client: WiredClient, extra: ExtraLike | undefined, timeoutMs = 15000): Promise<void> {
+async function ensureReady(client: McpClient, extra: ExtraLike | undefined, timeoutMs = 15000): Promise<void> {
   await client.waitUntilReady(timeoutMs, extra?.signal);
+}
+
+/** MCP status output: the client snapshot plus the sandboxed local root. */
+function statusView(client: McpClient): Record<string, unknown> {
+  const snapshot = client.statusSnapshot();
+  return {
+    ...snapshot,
+    connection: { ...snapshot.connection, local_root: client.config.localRoot },
+  };
 }
 
 const privilegePatchShape = {
@@ -166,7 +186,7 @@ function describeAccount(account: {
   };
 }
 
-export function registerTools(server: McpServer, client: WiredClient, sandbox: LocalSandbox): void {
+export function registerTools(server: McpServer, client: McpClient, sandbox: LocalSandbox): void {
   server.registerTool(
     "wired_status",
     {
@@ -191,7 +211,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
             // Report the current snapshot when not connected quickly enough, auth failed, or disconnected.
           }
         }
-        return jsonResult(client.statusSnapshot());
+        return jsonResult(statusView(client));
       }),
   );
 
@@ -247,12 +267,12 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
             accepted: true,
             fingerprint_sha256: mismatch.actual,
             persisted_to: trusted.persisted_to,
-            status: client.statusSnapshot(),
+            status: statusView(client),
           });
         }
         if (args.action === "disconnect") {
           await client.disconnect();
-          return jsonResult(client.statusSnapshot());
+          return jsonResult(statusView(client));
         }
         try {
           await client.reconnect();
@@ -260,10 +280,10 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
           throw new WiredError(
             error instanceof WiredError ? error.code : "RECONNECT_FAILED",
             `Reconnect failed: ${toErrorMessage(error)}`,
-            { details: { status: client.statusSnapshot() } },
+            { details: { status: statusView(client) } },
           );
         }
-        return jsonResult(client.statusSnapshot());
+        return jsonResult(statusView(client));
       }),
   );
 
@@ -425,7 +445,7 @@ export function registerTools(server: McpServer, client: WiredClient, sandbox: L
             }
           }
         }
-        const snapshot = client.statusSnapshot();
+        const snapshot = statusView(client);
         return jsonResult({ updated, desired: client.getDesiredProfile(), self: snapshot.self });
       }),
   );

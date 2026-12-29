@@ -3,6 +3,12 @@ import type { Privileges } from "./privileges.ts";
 import type { AccountRights } from "./rights.ts";
 import type { StyleRange } from "./style.ts";
 
+/** Application identity sent to the server in the CLIENT command and used as the log prefix. */
+export interface ClientIdentity {
+  name: string;
+  version: string;
+}
+
 export interface ServerInfo {
   appVersion: string;
   protocolVersion: string;

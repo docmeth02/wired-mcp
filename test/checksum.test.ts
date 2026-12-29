@@ -3,8 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { guessMimeType, wiredChecksumForFile } from "../src/checksum.ts";
-import { CHECKSUM_SIZE } from "../src/constants.ts";
+import { CHECKSUM_SIZE, guessMimeType, wiredChecksumForFile } from "@wired/client";
 
 let dir: string;
 beforeAll(async () => {

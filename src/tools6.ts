@@ -2,15 +2,18 @@ import { readFile, writeFile } from "node:fs/promises";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { prepareText, requirePermission } from "./access.ts";
-import { guessMimeType } from "./checksum.ts";
-import type { WiredClient } from "./client.ts";
-import type { OutgoingAttribute } from "./encoding.ts";
-import { outcomeUnknownPayload, serializeError, WiredError } from "./errors.ts";
+import {
+  guessMimeType,
+  isValidLinkAddress,
+  normalizeId64Input,
+  outcomeUnknownPayload,
+  serializeError,
+  WiredError,
+  type OutgoingAttribute,
+} from "@wired/client";
+import { prepareText, requirePermission, type McpClient } from "./access.ts";
 import type { LocalSandbox } from "./local-files.ts";
 import { neutralPictureName } from "./pictures.ts";
-import { normalizeId64Input } from "./protocol.ts";
-import { isValidLinkAddress } from "./style.ts";
 
 type ExtraLike = {
   signal?: AbortSignal;
@@ -41,7 +44,7 @@ async function runTool(fn: () => Promise<CallToolResult>): Promise<CallToolResul
   }
 }
 
-async function ensureReady(client: WiredClient, extra: ExtraLike | undefined, timeoutMs = 15000): Promise<void> {
+async function ensureReady(client: McpClient, extra: ExtraLike | undefined, timeoutMs = 15000): Promise<void> {
   await client.waitUntilReady(timeoutMs, extra?.signal);
 }
 
@@ -66,7 +69,7 @@ function imageBlock(data: Buffer): CallToolResult["content"][number] | undefined
 const idInput = z.union([z.string().min(1), z.number().int().positive()]);
 const linkInput = z.object({ name: z.string().min(1), address: z.string().min(1) });
 
-export function registerProtocol6Tools(server: McpServer, client: WiredClient, sandbox: LocalSandbox): void {
+export function registerProtocol6Tools(server: McpServer, client: McpClient, sandbox: LocalSandbox): void {
   server.registerTool(
     "wired_reactions",
     {

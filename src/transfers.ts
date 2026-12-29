@@ -2,13 +2,17 @@ import { createReadStream, createWriteStream } from "node:fs";
 import { lstat, rename } from "node:fs/promises";
 import { once } from "node:events";
 import type { TLSSocket } from "node:tls";
-import { CHECKSUM_SIZE } from "./constants.ts";
-import type { WiredClient } from "./client.ts";
-import { wiredChecksumForFile } from "./checksum.ts";
-import { WiredError, toErrorMessage } from "./errors.ts";
+import {
+  CHECKSUM_SIZE,
+  normalizeRemotePath,
+  remoteBasename,
+  toErrorMessage,
+  wiredChecksumForFile,
+  WiredError,
+  type TransferConnection,
+} from "@wired/client";
+import type { McpClient } from "./access.ts";
 import type { LocalSandbox } from "./local-files.ts";
-import { normalizeRemotePath, remoteBasename } from "./remote-path.ts";
-import type { TransferConnection } from "./types.ts";
 
 export interface TransferProgress {
   phase: "queued" | "downloading" | "uploading" | "verifying";
@@ -143,7 +147,7 @@ async function finishWriteStream(stream: ReturnType<typeof createWriteStream>): 
 }
 
 export async function downloadFile(
-  client: WiredClient,
+  client: McpClient,
   sandbox: LocalSandbox,
   options: DownloadOptions,
 ): Promise<DownloadResult> {
@@ -327,7 +331,7 @@ export async function downloadFile(
 }
 
 export async function uploadFile(
-  client: WiredClient,
+  client: McpClient,
   sandbox: LocalSandbox,
   options: UploadOptions,
 ): Promise<UploadResult> {

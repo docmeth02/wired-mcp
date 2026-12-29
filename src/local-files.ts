@@ -1,6 +1,6 @@
 import { lstat, mkdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { WiredError } from "./errors.ts";
+import { WiredError } from "@wired/client";
 
 export interface DownloadTarget {
   finalPath: string;

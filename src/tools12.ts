@@ -1,13 +1,20 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { prepareText, requirePermission, styleAttributes } from "./access.ts";
-import type { WiredClient } from "./client.ts";
-import type { OutgoingAttribute } from "./encoding.ts";
-import { WiredError, outcomeUnknownPayload, serializeError } from "./errors.ts";
-import { buildInviteLink, parseInviteLink } from "./invite.ts";
-import { encodeAccessGrants, normalizeConversationRef, normalizeId64Input } from "./protocol.ts";
-import type { InvitationCodeInfo, RegistrationResult } from "./types.ts";
+import {
+  buildInviteLink,
+  encodeAccessGrants,
+  normalizeConversationRef,
+  normalizeId64Input,
+  outcomeUnknownPayload,
+  parseInviteLink,
+  serializeError,
+  WiredError,
+  type InvitationCodeInfo,
+  type OutgoingAttribute,
+  type RegistrationResult,
+} from "@wired/client";
+import { prepareText, requirePermission, styleAttributes, type McpClient } from "./access.ts";
 
 type ExtraLike = {
   signal?: AbortSignal;
@@ -42,7 +49,7 @@ async function runTool(fn: () => Promise<CallToolResult>): Promise<CallToolResul
   }
 }
 
-async function ensureReady(client: WiredClient, extra: ExtraLike | undefined, timeoutMs = 15000): Promise<void> {
+async function ensureReady(client: McpClient, extra: ExtraLike | undefined, timeoutMs = 15000): Promise<void> {
   await client.waitUntilReady(timeoutMs, extra?.signal);
 }
 
@@ -67,7 +74,7 @@ const accessGrantInput = z.object({
 });
 
 function buildStyleAttributes(
-  client: WiredClient,
+  client: McpClient,
   text: string,
   style: string | undefined,
 ): OutgoingAttribute[] {
@@ -85,7 +92,7 @@ function registrationHint(error: unknown): unknown {
   return error;
 }
 
-export function registerProtocol12Tools(server: McpServer, client: WiredClient): void {
+export function registerProtocol12Tools(server: McpServer, client: McpClient): void {
   server.registerTool(
     "wired_entries",
     {

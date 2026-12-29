@@ -3,14 +3,15 @@ import {
   parseAgreement,
   parseApplication,
   parseConnect,
+  parseEffectiveRights,
   parseNewFile,
   parsePictureReady,
   parsePictureReceived,
   parsePicturesAttribute,
   parseProfile,
   parseReactionSummary,
-} from "../src/protocol.ts";
-import { parseEffectiveRights, parseRightsAttribute } from "../src/rights.ts";
+  parseRightsAttribute,
+} from "@wired/client";
 
 describe("Build 6/7 protocol parsers", () => {
   test("parses pictures separated by GS and RS", () => {

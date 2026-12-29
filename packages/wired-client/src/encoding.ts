@@ -1,13 +1,7 @@
 import { release as osRelease } from "node:os";
-import {
-  APP_NAME,
-  APP_VERSION,
-  EOT,
-  FS_CHAR,
-  MAX_INBOUND_FRAME,
-  MAX_OUTBOUND_FRAME,
-} from "./constants.ts";
+import { EOT, FS_CHAR, MAX_INBOUND_FRAME, MAX_OUTBOUND_FRAME } from "./constants.ts";
 import { WiredError } from "./errors.ts";
+import type { ClientIdentity } from "./types.ts";
 
 export interface WireMessage {
   id: number;
@@ -167,10 +161,10 @@ export function optionalString(value: string | undefined): string | undefined {
   return value === undefined ? undefined : value;
 }
 
-export function clientVersionString(): string {
+export function clientVersionString(identity: ClientIdentity): string {
   const osName = process.platform === "darwin" ? "Darwin" : process.platform;
   const osVersion = osRelease();
   const arch = process.arch;
   const clean = (s: string) => s.replace(/[();\s]+/g, "_");
-  return `${APP_NAME}/${APP_VERSION} (${clean(osName)}; ${clean(String(osVersion))}; ${clean(arch)})`;
+  return `${identity.name}/${identity.version} (${clean(osName)}; ${clean(String(osVersion))}; ${clean(arch)})`;
 }

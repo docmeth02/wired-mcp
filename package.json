@@ -1,9 +1,12 @@
 {
   "name": "wired-mcp",
   "version": "0.1.1",
-  "description": "MCP server for the Wired 1.1 protocol",
+  "description": "MCP server for the Wired protocol",
   "private": true,
   "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
   "bin": {
     "wired-mcp": "./src/main.ts"
   },
@@ -23,6 +26,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
+    "@wired/client": "workspace:*",
     "zod": "^4.6.7"
   },
   "devDependencies": {

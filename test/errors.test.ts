@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { WiredError } from "../src/errors.ts";
+import { WiredError } from "@wired/client";
 
 describe("WiredError.fromServer", () => {
   test("avoids repeating a server message identical to the known error label", () => {

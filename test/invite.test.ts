@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildInviteLink, isReachableInviteHost, parseInviteLink, sanitizeInviteCode } from "../src/invite.ts";
-import { guessMimeType } from "../src/checksum.ts";
+import { buildInviteLink, guessMimeType, isReachableInviteHost, parseInviteLink, sanitizeInviteCode } from "@wired/client";
 import { neutralPictureName } from "../src/pictures.ts";
 
 describe("invitation links", () => {

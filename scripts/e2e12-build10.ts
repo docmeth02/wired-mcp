@@ -8,10 +8,9 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { WiredClient, wiredChecksumForFile, WiredError } from "@wired/client";
+import { APP_NAME, APP_VERSION } from "../src/constants.ts";
 import { loadConfig } from "../src/config.ts";
-import { WiredClient } from "../src/client.ts";
-import { wiredChecksumForFile } from "../src/checksum.ts";
-import { WiredError } from "../src/errors.ts";
 import { LocalSandbox } from "../src/local-files.ts";
 import { uploadFile } from "../src/transfers.ts";
 
@@ -38,7 +37,7 @@ async function expectServerError(action: () => Promise<unknown>, code: number, d
 }
 
 const config = loadConfig(process.env, { loadDotEnv: true });
-const client = new WiredClient(config);
+const client = new WiredClient(config, { name: APP_NAME, version: APP_VERSION });
 const localRoot = await mkdtemp(path.join(tmpdir(), "wired-mcp-build10-"));
 const sandbox = new LocalSandbox(localRoot);
 let folderCreated = false;

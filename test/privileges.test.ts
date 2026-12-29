@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { PRIVILEGE_NAMES } from "../src/constants.ts";
-import { passwordToken, sha1Hex } from "../src/checksum.ts";
-import { encodePrivileges, emptyPrivileges, mergePrivileges, parsePrivileges } from "../src/privileges.ts";
+import {
+  PRIVILEGE_NAMES,
+  encodePrivileges,
+  emptyPrivileges,
+  mergePrivileges,
+  parsePrivileges,
+  passwordToken,
+  sha1Hex,
+} from "@wired/client";
 
 describe("privileges", () => {
   test("has the 23 RFC 2.9 fields in order", () => {

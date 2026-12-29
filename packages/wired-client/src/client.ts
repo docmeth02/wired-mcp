@@ -10,7 +10,7 @@ import {
   type ParsedAttributes,
 } from "./attributes.ts";
 import { GS_CHAR, FILE_TYPE_NAMES, MAX_TEXT_BYTES, PUBLIC_CHAT, RS_CHAR } from "./constants.ts";
-import { persistTlsFingerprint, type WiredConfig } from "./config.ts";
+import { persistTlsFingerprint, type WiredClientConfig } from "./config.ts";
 import { passwordToken } from "./checksum.ts";
 import {
   encodeCommand,
@@ -24,7 +24,7 @@ import {
   type WireMessage,
 } from "./encoding.ts";
 import { WiredError, toErrorMessage } from "./errors.ts";
-import { logDebug } from "./log.ts";
+import { createLogger, type WiredLogger } from "./log.ts";
 import { parsePrivileges, type Privileges } from "./privileges.ts";
 import {
   EXTENSION_OFFER,
@@ -66,6 +66,7 @@ import { parseStyleRanges } from "./style.ts";
 import type {
   ApplicationInfo,
   ChatInfo,
+  ClientIdentity,
   ClientInfo,
   ConnectInfo,
   EventGap,
@@ -302,8 +303,8 @@ function parseTransferReady(args: string[]): TransferReady {
   };
 }
 
-export class WiredClient {
-  readonly config: WiredConfig;
+export class WiredClient<C extends WiredClientConfig = WiredClientConfig> {
+  readonly config: C;
   readonly users = new Map<number, UserInfo>();
   readonly chats = new Map<number, ChatInfo>();
   readonly images = new Map<number, Buffer>();
@@ -339,6 +340,8 @@ export class WiredClient {
   private taggedTransfers = new Map<string, TaggedTransfer>();
 
   private desired: { nick: string; status: string; icon?: number; iconImageBase64?: string };
+  private readonly versionString: string;
+  private readonly log: WiredLogger;
 
   private eventSeq = 0;
   private eventLog: HubEvent[] = [];
@@ -349,8 +352,10 @@ export class WiredClient {
   private pictureWaiters = new Map<string, PictureWaiter>();
   private connectionAbort = new AbortController();
 
-  constructor(config: WiredConfig) {
+  constructor(config: C, identity: ClientIdentity) {
     this.config = config;
+    this.versionString = clientVersionString(identity);
+    this.log = createLogger(identity.name, config.debug);
     this.desired = { nick: config.nick, status: config.status };
   }
 
@@ -538,7 +543,7 @@ export class WiredClient {
       const timeout = Math.max(5000, Math.min(15000, this.config.heartbeatMs || 15000));
       await this.ping(timeout);
     } catch (error) {
-      logDebug(this.config.debug, "Heartbeat failed", error);
+      this.log.debug("Heartbeat failed", error);
     } finally {
       this.heartbeatInFlight = false;
     }
@@ -549,7 +554,7 @@ export class WiredClient {
     try {
       await this.refreshPrivileges(15000);
     } catch (error) {
-      logDebug(this.config.debug, "Keep-active command failed", error);
+      this.log.debug("Keep-active command failed", error);
     }
   }
 
@@ -616,7 +621,7 @@ export class WiredClient {
     this.nextTag = 1;
     const frames: Buffer[] = [];
     // CLIENT must precede USER. A Wired 1.1/2.0 server ignores the second field.
-    frames.push(encodeCommand("CLIENT", [clientVersionString(), EXTENSION_OFFER]));
+    frames.push(encodeCommand("CLIENT", [this.versionString, EXTENSION_OFFER]));
     frames.push(encodeCommand("NICK", [this.desired.nick]));
     if (this.desired.icon !== undefined) {
       const iconArgs = [String(this.desired.icon)];
@@ -683,13 +688,13 @@ export class WiredClient {
           if (gen !== this.gen) return;
           const msg = parseWireMessage(frame);
           if (!msg) {
-            logDebug(this.config.debug, "Ignoring unparseable wire frame");
+            this.log.debug("Ignoring unparseable wire frame");
             continue;
           }
           try {
             this.dispatch(msg);
           } catch (error) {
-            logDebug(this.config.debug, `Error handling message ${msg.id}`, error);
+            this.log.debug(`Error handling message ${msg.id}`, error);
           }
         }
       } catch (error) {
@@ -701,7 +706,7 @@ export class WiredClient {
     socket.on("error", (error: Error) => {
       if (gen !== this.gen) return;
       this.lastSocketError = asWiredError(error, "CONNECTION_ERROR");
-      logDebug(this.config.debug, "Control socket error", error);
+      this.log.debug("Control socket error", error);
       if (!socket.destroyed) socket.destroy();
     });
 
@@ -1037,7 +1042,7 @@ export class WiredClient {
           const codeText = msg.args[1] ?? "";
           const code = /^\d+$/.test(codeText) ? Number(codeText) : -1;
           const attributesParsed = parseAttributes(msg.args, 2);
-          logDebug(this.config.debug, `211 tag=${tag} command=${commandName} code=${codeText}`);
+          this.log.debug(`211 tag=${tag} command=${commandName} code=${codeText}`);
           if (deferredError) {
             ctx.reject(deferredError);
             return true;
@@ -1074,7 +1079,7 @@ export class WiredClient {
       },
       { autoError: false },
     );
-    logDebug(this.config.debug, `send @${tag} ${commandName} args=${args.length} attrs=${attributes?.length ?? 0}`);
+    this.log.debug(`send @${tag} ${commandName} args=${args.length} attrs=${attributes?.length ?? 0}`);
     try {
       await this.writeRaw(encodeTaggedCommand(tag, commandName, args, attributes));
     } catch (error) {
@@ -1175,7 +1180,7 @@ export class WiredClient {
 
   private dispatch(msg: WireMessage): void {
     if (msg.id === 400 || msg.id === 401 || msg.id === 405) {
-      logDebug(this.config.debug, `recv transfer msg ${msg.raw.slice(0, 240)} pending=${this.pending?.command ?? "none"}`);
+      this.log.debug(`recv transfer msg ${msg.raw.slice(0, 240)} pending=${this.pending?.command ?? "none"}`);
     }
     if (msg.id === 404 && this.routePictureReply(msg)) return;
     if (this.pending) {
@@ -1503,7 +1508,7 @@ export class WiredClient {
           const removed = parseEntryRemoved(args);
           this.appendEvent("entry_removed", removed, 354);
         } catch (error) {
-          logDebug(this.config.debug, "Malformed 354 entry removed", error);
+          this.log.debug("Malformed 354 entry removed", error);
         }
         return;
       }
@@ -1512,7 +1517,7 @@ export class WiredClient {
           const marker = parseMarker(args);
           this.appendEvent("read_marker", { ...marker }, 356);
         } catch (error) {
-          logDebug(this.config.debug, "Malformed 356 read marker", error);
+          this.log.debug("Malformed 356 read marker", error);
         }
         return;
       }
@@ -1595,7 +1600,7 @@ export class WiredClient {
       this.appendEvent("server_error", { message: error.message, server_message: error.serverMessage }, msg.id);
       return;
     }
-    logDebug(this.config.debug, `Unhandled or late message ${msg.id}`);
+    this.log.debug(`Unhandled or late message ${msg.id}`);
   }
 
   private appendEvent(type: string, data: Record<string, unknown>, code?: number): HubEvent {
@@ -2245,7 +2250,7 @@ export class WiredClient {
         try {
           markers.push(parseMarker(msg.args));
         } catch (error) {
-          logDebug(this.config.debug, "Ignoring malformed 356", error);
+          this.log.debug("Ignoring malformed 356", error);
         }
         return true;
       }
@@ -2911,7 +2916,7 @@ export class WiredClient {
       return;
     }
     void this.listPages().catch((error) => {
-      logDebug(this.config.debug, "Background PAGES refresh failed", error);
+      this.log.debug("Background PAGES refresh failed", error);
     });
   }
 
@@ -3006,7 +3011,7 @@ export class WiredClient {
       await this.writeSocket(
         socket,
         Buffer.concat([
-          encodeCommand("CLIENT", [clientVersionString(), EXTENSION_OFFER]),
+          encodeCommand("CLIENT", [this.versionString, EXTENSION_OFFER]),
           encodeCommand("PING"),
         ]),
       );
@@ -3149,7 +3154,7 @@ export class WiredClient {
     return { persisted_to: persistedTo };
   }
 
-  statusSnapshot(): Record<string, unknown> {
+  statusSnapshot() {
     const self = this.selfUid !== undefined ? this.users.get(this.selfUid) : undefined;
     const selfSummary = {
       id: this.selfUid ?? null,
@@ -3191,7 +3196,6 @@ export class WiredClient {
         tls_mismatch: this.tlsMismatch ?? null,
         heartbeat_ms: this.config.heartbeatMs,
         keep_active_ms: this.config.keepActiveMs,
-        local_root: this.config.localRoot,
       },
       server: this.serverInfo ?? null,
       self: selfSummary,
@@ -3457,7 +3461,7 @@ export class WiredClient {
         socket?.end();
       });
     } catch (error) {
-      logDebug(this.config.debug, `release transfer ticket failed: ${toErrorMessage(error)}`);
+      this.log.debug(`release transfer ticket failed: ${toErrorMessage(error)}`);
     } finally {
       if (socket && !socket.destroyed) socket.destroy();
     }
@@ -3579,7 +3583,7 @@ export class WiredClient {
 
 }
 
-function explainTlsError(error: Error, cfg: WiredConfig): WiredError {
+function explainTlsError(error: Error, cfg: WiredClientConfig): WiredError {
   const message = error.message;
   const lower = message.toLowerCase();
   if (

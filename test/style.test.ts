@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseStyleRanges } from "../src/style.ts";
+import { parseStyleRanges } from "@wired/client";
 
 describe("parseStyleRanges", () => {
   test("keeps colons in link addresses", () => {

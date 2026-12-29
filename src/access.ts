@@ -1,6 +1,8 @@
-import type { WiredClient } from "./client.ts";
-import type { OutgoingAttribute } from "./encoding.ts";
-import { WiredError } from "./errors.ts";
+import { WiredError, type OutgoingAttribute, type WiredClient } from "@wired/client";
+import type { WiredConfig } from "./config.ts";
+
+/** Wired client running on the MCP configuration, which adds the sandbox root and permission flags. */
+export type McpClient = WiredClient<WiredConfig>;
 
 export type PermissionKind = "write" | "delete" | "rights";
 
@@ -11,7 +13,7 @@ const PERMISSION_ENV: Record<PermissionKind, string> = {
 };
 
 /** Reading is always available; writes, deletions and rights changes need explicit opt-in. */
-export function requirePermission(client: WiredClient, kind: PermissionKind, action: string): void {
+export function requirePermission(client: McpClient, kind: PermissionKind, action: string): void {
   if (!client.config.permissions[kind]) {
     throw new WiredError(
       "PERMISSION_DENIED",
@@ -35,7 +37,7 @@ function hasForbiddenTextChars(text: string, allowNewlines: boolean): string | u
 
 /** Normalize line endings and enforce Wired 1.2 TEXT/LINE rules when negotiated. */
 export function prepareText(
-  client: WiredClient,
+  client: McpClient,
   value: string,
   what: string,
   options?: { allowEmpty?: boolean; kind?: "text" | "line"; maxBytes?: number },
@@ -65,7 +67,7 @@ export function prepareText(
   return text;
 }
 
-export function styleAttributes(client: WiredClient, text: string, style: string | undefined): OutgoingAttribute[] {
+export function styleAttributes(client: McpClient, text: string, style: string | undefined): OutgoingAttribute[] {
   if (style === undefined || style === "") return [];
   if (!client.isExtended || !client.hasCapability("style")) {
     throw new WiredError("CAPABILITY_UNAVAILABLE", "Formatted text needs Wired 1.2 style support from the server");

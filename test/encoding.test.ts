@@ -1,7 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { FrameDecoder, encodeCommand, parseWireMessage } from "../src/encoding.ts";
-import { EOT_CHAR, FS_CHAR, MAX_OUTBOUND_FRAME } from "../src/constants.ts";
-import { WiredError } from "../src/errors.ts";
+import { EOT_CHAR, FS_CHAR, FrameDecoder, encodeCommand, MAX_OUTBOUND_FRAME, parseWireMessage, WiredError } from "@wired/client";
 
 describe("encodeCommand", () => {
   test("encodes commands without arguments", () => {

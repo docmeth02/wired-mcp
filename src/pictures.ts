@@ -1,4 +1,4 @@
-import { guessMimeType } from "./checksum.ts";
+import { guessMimeType } from "@wired/client";
 
 const EXTENSION_BY_MIME: Record<string, string> = {
   "image/png": "png",

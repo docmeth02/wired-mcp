@@ -2,8 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { WiredError } from "@wired/client";
 import { LocalSandbox } from "../src/local-files.ts";
-import { WiredError } from "../src/errors.ts";
 
 let base: string;
 let root: string;

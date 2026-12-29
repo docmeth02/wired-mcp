@@ -2,12 +2,13 @@ import { describe, expect, test } from "bun:test";
 import {
   OFFERED_CAPABILITIES,
   parseBan,
+  parseEffectiveRights,
   parseMonitorTransfer,
   parseMonitorUser,
+  parseRightsAttribute,
   parseServerEvent,
   parseSetting,
-} from "../src/protocol.ts";
-import { parseEffectiveRights, parseRightsAttribute } from "../src/rights.ts";
+} from "@wired/client";
 import { findDestructiveSettingChanges } from "../src/settings-safety.ts";
 
 describe("Build 9 negotiation and rights", () => {

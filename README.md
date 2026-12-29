@@ -1,6 +1,11 @@
 # wired-mcp
 
-MCP server for the Wired 1.1 (RFC 2) BBS protocol. It connects to one Wired server over TLS, keeps the session alive, and exposes the Wired 1.1 command set as MCP tools over stdio.
+ MCP server for the Wired protocol. It connects to one Wired server over TLS, keeps the session alive, and exposes the Wired command set as MCP tools over stdio.
+
+## Repository layout
+
+- `src/` — MCP adapter: tool definitions, permission policy, local file sandbox, and MCP configuration.
+- `packages/wired-client/` — reusable Wired protocol client (`@wired/client` workspace package): TLS connection/login, negotiation, tagged commands, event stream, state caches, typed protocol parsers, and config loader. It has no MCP SDK or zod dependency.
 
 ## Development
 

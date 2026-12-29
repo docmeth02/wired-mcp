@@ -1,9 +1,8 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { requirePermission } from "./access.ts";
-import type { WiredClient } from "./client.ts";
-import { WiredError, outcomeUnknownPayload, serializeError } from "./errors.ts";
+import { outcomeUnknownPayload, serializeError, WiredError } from "@wired/client";
+import { requirePermission, type McpClient } from "./access.ts";
 import { findDestructiveSettingChanges } from "./settings-safety.ts";
 
 type ExtraLike = {
@@ -33,13 +32,13 @@ async function runTool(fn: () => Promise<CallToolResult>): Promise<CallToolResul
   }
 }
 
-async function ensureReady(client: WiredClient, extra: ExtraLike | undefined, timeoutMs = 15000): Promise<void> {
+async function ensureReady(client: McpClient, extra: ExtraLike | undefined, timeoutMs = 15000): Promise<void> {
   await client.waitUntilReady(timeoutMs, extra?.signal);
 }
 
 const idInput = z.union([z.string().min(1), z.number().int().positive()]);
 
-export function registerProtocol9Tools(server: McpServer, client: WiredClient): void {
+export function registerProtocol9Tools(server: McpServer, client: McpClient): void {
   server.registerTool(
     "wired_settings",
     {

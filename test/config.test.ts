@@ -4,8 +4,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig, normalizeFingerprint } from "../src/config.ts";
-import { WiredError } from "../src/errors.ts";
+import { normalizeFingerprint, WiredError } from "@wired/client";
+import { loadConfig } from "../src/config.ts";
 
 let tempDir: string;
 
